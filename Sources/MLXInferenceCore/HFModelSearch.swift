@@ -46,8 +46,8 @@ public struct HFModelResult: Identifiable, Sendable, Decodable {
     /// Best-effort parameter size extracted from the model ID name.
     public var paramSizeHint: String? {
         let patterns = [
-            #"(\d+)[xX](\d+)[Bb]"#, // 8x7B MoE
-            #"(\d+\.?\d*)[BbmM]"#   // 7B, 0.5B, 3.8B, 350M, 150m
+            #"(\d+)[xX](\d+(?:\.\d+)?)[Bb](?![Ii][Tt])"#,   // 8x7B, 2x3.5B MoE; not 4bit
+            #"(\d+(?:\.\d+)?)[BbmM](?![Ii][Tt])"#           // 7B, 0.5B, 350M; not 4bit / 8bits
         ]
         for pattern in patterns {
             if let match = repoName.range(of: pattern, options: .regularExpression) {
@@ -118,13 +118,21 @@ public enum HFSizeFilter: CaseIterable, Sendable, Equatable {
         
         let size: Double
         if txt.hasSuffix("m") {
-            let mStr = txt.replacingOccurrences(of: "m", with: "")
+            let mStr = String(txt.dropLast())
             guard let mSize = Double(mStr) else { return false }
             size = mSize / 1000.0 // Convert to Billions
+        } else if txt.hasSuffix("b") {
+            let bStr = String(txt.dropLast())
+            if let xIdx = bStr.firstIndex(of: "x") {
+                guard let count = Double(bStr[..<xIdx]),
+                      let expertSize = Double(bStr[bStr.index(after: xIdx)...]) else { return false }
+                size = count * expertSize
+            } else {
+                guard let bSize = Double(bStr) else { return false }
+                size = bSize
+            }
         } else {
-            let bStr = txt.replacingOccurrences(of: "b", with: "")
-            guard let bSize = Double(bStr) else { return false }
-            size = bSize
+            return false
         }
         
         switch self {

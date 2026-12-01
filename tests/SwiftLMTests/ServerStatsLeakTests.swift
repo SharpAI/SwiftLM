@@ -27,21 +27,47 @@ final class ServerStatsLeakTests: XCTestCase {
         consuming func finish(_ trailingHeaders: HTTPFields?) async throws {}
     }
 
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+
+        init(_ continuation: CheckedContinuation<Bool, Never>) {
+            self.continuation = continuation
+        }
+
+        func resume(_ value: Bool) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: value)
+        }
+    }
+
     private func waitCompletes(_ sem: AsyncSemaphore, timeoutNs: UInt64 = 1_000_000_000) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
+        await withCheckedContinuation { (outer: CheckedContinuation<Bool, Never>) in
+            let once = ResumeOnce(outer)
+            let timeoutTask = Task {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                once.resume(false)
+            }
+            Task {
                 await sem.wait()
                 await sem.signal()
-                return true
+                timeoutTask.cancel()
+                once.resume(true)
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
         }
+    }
+
+    /// Guard on the test helper itself: if a semaphore is never released, `waitCompletes`
+    /// must return `false` within the deadline rather than hanging the test runner.
+    func testWaitCompletesReturnsFalseOnTimeoutWithoutHanging() async {
+        let sem = AsyncSemaphore(limit: 1)
+        await sem.wait()
+        let acquired = await waitCompletes(sem, timeoutNs: 50_000_000)
+        XCTAssertFalse(acquired, "waitCompletes should time out and return false when semaphore stays held")
+        await sem.signal()
     }
 
     /// Regression: when `startGeneration` throws in `handleChatStreaming`, the handler

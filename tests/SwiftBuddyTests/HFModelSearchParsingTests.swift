@@ -12,12 +12,18 @@ final class HFModelSearchParsingTests: XCTestCase {
         XCTAssertNil(model("mlx-community/Phi-4-mini-4bit").paramSizeHint)
         XCTAssertNil(model("mlx-community/DeepSeek-V3-0324-4bit").paramSizeHint)
         XCTAssertNil(model("mlx-community/Mistral-Small-Instruct-8bit").paramSizeHint)
+        XCTAssertNil(model("mlx-community/Mistral-Small-Instruct-8bits").paramSizeHint)
 
-        // Real parameter sizes followed by quantization suffixes still parse.
+        // Real parameter sizes followed by quantization suffixes or version letters still parse.
+        XCTAssertEqual(model("mlx-community/Mistral-7Bv0.3").paramSizeHint, "7B")
+        XCTAssertTrue(HFSizeFilter.under7B.matches(model("mlx-community/Mistral-7Bv0.3").paramSizeHint))
         XCTAssertEqual(model("mlx-community/Qwen2.5-7B-Instruct-4bit").paramSizeHint, "7B")
         XCTAssertEqual(model("mlx-community/gemma-4-e2b-it-4bit").paramSizeHint, "2b")
+        XCTAssertEqual(model("mlx-community/SmolLM-135M").paramSizeHint, "135M")
         XCTAssertEqual(model("mlx-community/SmolLM2-135M-Instruct-4bit").paramSizeHint, "135M")
+        XCTAssertEqual(model("mlx-community/Mixtral-8x7B-Instruct-v0.1").paramSizeHint, "8x7B")
         XCTAssertEqual(model("mlx-community/Mixtral-8x7B-Instruct-v0.1-4bit").paramSizeHint, "8x7B")
+        XCTAssertEqual(model("mlx-community/Qwen3-30B-A3B-2x3.5B").paramSizeHint, "2x3.5B")
         XCTAssertEqual(model("mlx-community/MoE-2x3.5B-4bit").paramSizeHint, "2x3.5B")
     }
 

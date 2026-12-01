@@ -46,8 +46,8 @@ public struct HFModelResult: Identifiable, Sendable, Decodable {
     /// Best-effort parameter size extracted from the model ID name.
     public var paramSizeHint: String? {
         let patterns = [
-            #"(\d+)[xX](\d+(?:\.\d+)?)[Bb](?![A-Za-z])"#, // 8x7B, 2x3.5B MoE
-            #"(\d+(?:\.\d+)?)[BbmM](?![A-Za-z])"#         // 7B, 0.5B, 3.8B, 350M, 150m (not 4bit/8bit)
+            #"(\d+)[xX](\d+(?:\.\d+)?)[Bb](?![Ii][Tt])"#,   // 8x7B, 2x3.5B MoE; not 4bit
+            #"(\d+(?:\.\d+)?)[BbmM](?![Ii][Tt])"#           // 7B, 0.5B, 350M; not 4bit / 8bits
         ]
         for pattern in patterns {
             if let match = repoName.range(of: pattern, options: .regularExpression) {

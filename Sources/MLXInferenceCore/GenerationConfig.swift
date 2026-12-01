@@ -100,6 +100,47 @@ public struct GenerationConfig: Sendable, Codable {
 
     public static let `default` = GenerationConfig()
 
+    private enum CodingKeys: String, CodingKey {
+        case maxTokens
+        case temperature
+        case topP
+        case topK
+        case minP
+        case repetitionPenalty
+        case seed
+        case enableThinking
+        case prefillSize
+        case kvBits
+        case kvGroupSize
+        case turboKV
+        case streamExperts
+        case enableMTP
+        case numMTPTokens
+    }
+
+    /// Decodes persisted configurations while remaining backward-compatible with
+    /// payloads saved by earlier versions that did not include newer fields.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = GenerationConfig.default
+
+        self.maxTokens = try container.decodeIfPresent(Int.self, forKey: .maxTokens) ?? defaults.maxTokens
+        self.temperature = try container.decodeIfPresent(Float.self, forKey: .temperature) ?? defaults.temperature
+        self.topP = try container.decodeIfPresent(Float.self, forKey: .topP) ?? defaults.topP
+        self.topK = try container.decodeIfPresent(Int.self, forKey: .topK) ?? defaults.topK
+        self.minP = try container.decodeIfPresent(Float.self, forKey: .minP) ?? defaults.minP
+        self.repetitionPenalty = try container.decodeIfPresent(Float.self, forKey: .repetitionPenalty) ?? defaults.repetitionPenalty
+        self.seed = try container.decodeIfPresent(UInt64.self, forKey: .seed)
+        self.enableThinking = try container.decodeIfPresent(Bool.self, forKey: .enableThinking) ?? defaults.enableThinking
+        self.prefillSize = try container.decodeIfPresent(Int.self, forKey: .prefillSize) ?? defaults.prefillSize
+        self.kvBits = try container.decodeIfPresent(Int.self, forKey: .kvBits)
+        self.kvGroupSize = try container.decodeIfPresent(Int.self, forKey: .kvGroupSize) ?? defaults.kvGroupSize
+        self.turboKV = try container.decodeIfPresent(Bool.self, forKey: .turboKV) ?? defaults.turboKV
+        self.streamExperts = try container.decodeIfPresent(Bool.self, forKey: .streamExperts) ?? defaults.streamExperts
+        self.enableMTP = try container.decodeIfPresent(Bool.self, forKey: .enableMTP) ?? defaults.enableMTP
+        self.numMTPTokens = try container.decodeIfPresent(Int.self, forKey: .numMTPTokens) ?? defaults.numMTPTokens
+    }
+
     // MARK: — Persistence
 
     private static let storageKey = "swiftlm.generationConfig"

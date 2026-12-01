@@ -3639,8 +3639,9 @@ func handleChatStreaming(
         }
         // Safety net: the tail is normally released in `case .info`, but a stream that
         // ends without one — a generation error, or cancellation mid-decode — would
-        // otherwise discard up to maxStopLength-1 characters of real output, and in
-        // JSON mode the whole buffered reply.
+        // otherwise discard up to maxStopLength-1 characters of real output, any text
+        // held in the thinking tracker waiting on a partial tag, and in JSON mode the
+        // whole buffered reply.
         if !stopped {
             flushJSONBuffer()
         }
@@ -3650,6 +3651,15 @@ func handleChatStreaming(
             if !r.isEmpty || !c.isEmpty {
                 cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
                                     content: c.isEmpty ? nil : c, finishReason: nil))
+            }
+        }
+        if !stopped && enableThinking {
+            let (r, c) = tracker.flush()
+            if !r.isEmpty || !c.isEmpty {
+                cont.yield(sseChunk(modelId: modelId,
+                                    reasoningContent: r.isEmpty ? nil : r,
+                                    content: c.isEmpty ? nil : c,
+                                    finishReason: nil))
             }
         }
         cont.finish()

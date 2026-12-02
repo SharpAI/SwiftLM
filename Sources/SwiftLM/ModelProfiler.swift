@@ -192,7 +192,6 @@ enum ModelProfiler {
         let headDim: Int?
         let intermediateSize: Int?
         let vocabSize: Int?
-        let quantizationConfig: QuantConfig?
         let textConfig: TextConfig?
         let layerTypes: [String]?
         let slidingWindow: Int?
@@ -208,7 +207,6 @@ enum ModelProfiler {
             case headDim = "head_dim"
             case intermediateSize = "intermediate_size"
             case vocabSize = "vocab_size"
-            case quantizationConfig = "quantization_config"
             case textConfig = "text_config"
             case layerTypes = "layer_types"
             case slidingWindow = "sliding_window"
@@ -245,16 +243,6 @@ enum ModelProfiler {
         }
     }
 
-    private struct QuantConfig: Decodable {
-        let bits: Int?
-        let groupSize: Int?
-
-        enum CodingKeys: String, CodingKey {
-            case bits
-            case groupSize = "group_size"
-        }
-    }
-
     // MARK: Profiling
 
     /// Profile a model from its local directory (after download).
@@ -283,8 +271,14 @@ enum ModelProfiler {
         let intermediateSize = config.intermediateSize ?? config.textConfig?.intermediateSize ?? (hiddenSize * 4)
         let vocabSize = config.vocabSize ?? config.textConfig?.vocabSize ?? 32000
 
-        // Detect quantization
-        let quantBits = config.quantizationConfig?.bits ?? detectQuantBits(modelId: modelId)
+        let rawConfig = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any]
+
+        // Detect quantization: check explicit config.json objects (`quantization` used by
+        // MLX checkpoints as well as HuggingFace `quantization_config`, top-level or nested
+        // under language sub-configs) before falling back to model ID heuristics.
+        let quantBits =
+            rawConfig.flatMap(findQuantizationBits(in:))
+            ?? detectQuantBits(modelId: modelId)
 
         // Detect MoE.
         //
@@ -297,7 +291,6 @@ enum ModelProfiler {
         // An explicit count is authoritative in both directions: a config that says it
         // has one expert is dense, whatever its model_type is called. The model_type
         // heuristic applies only when no known key was present at all.
-        let rawConfig = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any]
         let expertCounts: (total: Int?, active: Int?) =
             rawConfig.map { findExpertCounts(in: $0) } ?? (total: nil, active: nil)
         let numExperts = expertCounts.total
@@ -414,9 +407,12 @@ enum ModelProfiler {
     }
 
     private static func intValue(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return nil
+        }
         switch value {
         case let v as Int: return v
-        case let v as NSNumber: return v.intValue
+        case let v as NSNumber: return Int(exactly: v.doubleValue)
         case let v as String: return Int(v)
         default: return nil
         }
@@ -436,17 +432,85 @@ enum ModelProfiler {
         return ["mixtral", "dbrx", "grok"].contains { normalized.contains($0) }
     }
 
-    /// Detect quantization bits from model ID string patterns.
+    /// Reads positive quantization bit-width from MLX `quantization` or HuggingFace
+    /// `quantization_config` dictionaries (top-level or nested under language sub-configs
+    /// such as `text_config` or `thinker_config.text_config`), ignoring non-dictionary
+    /// values such as `"none"` and non-language encoders.
+    private static func findQuantizationBits(in rawConfig: [String: Any]) -> Int? {
+        var scopes: [[String: Any]] = [rawConfig]
+        for key in languageContainerPriority {
+            if let child = rawConfig[key] as? [String: Any] {
+                scopes.append(child)
+                if let nestedText = child["text_config"] as? [String: Any] {
+                    scopes.append(nestedText)
+                }
+            }
+        }
+        for scope in scopes {
+            for key in ["quantization", "quantization_config"] {
+                if let container = scope[key] as? [String: Any],
+                   let bits = intValue(container["bits"]),
+                   bits > 0
+                {
+                    return bits
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Detect quantization bits from model ID string patterns using alphanumeric token
+    /// boundaries so parameter-size tags like `-2b-` or wider bit suffixes like `16bit`
+    /// and `32bit` are never misread as lower bit-widths.
     private static func detectQuantBits(modelId: String) -> Int {
         let lower = modelId.lowercased()
-        if lower.contains("2bit") || lower.contains("q2") || lower.contains("-2b-") { return 2 }
-        if lower.contains("3bit") || lower.contains("q3") { return 3 }
-        if lower.contains("4bit") || lower.contains("q4") || lower.contains("int4") { return 4 }
-        if lower.contains("8bit") || lower.contains("q8") || lower.contains("int8") { return 8 }
-        if lower.contains("bf16") || lower.contains("fp16") { return 16 }
-        if lower.contains("fp32") || lower.contains("f32") { return 32 }
+        let rules: [(tokens: [String], bits: Int)] = [
+            (["2bit", "2-bit", "q2", "iq2"], 2),
+            (["3bit", "3-bit", "q3", "iq3"], 3),
+            (["4bit", "4-bit", "q4", "iq4", "int4", "fp4", "mxfp4", "nvfp4"], 4),
+            (["6bit", "6-bit", "q6"], 6),
+            (["8bit", "8-bit", "q8", "int8", "fp8", "mxfp8"], 8),
+            (["16bit", "16-bit", "bf16", "fp16", "f16"], 16),
+            (["32bit", "32-bit", "fp32", "f32"], 32),
+        ]
+        for rule in rules {
+            if rule.tokens.contains(where: { hasIsolatedToken($0, in: lower) }) {
+                return rule.bits
+            }
+        }
         // Default to 16-bit if unknown
         return 16
+    }
+
+    private static func hasIsolatedToken(_ token: String, in text: String) -> Bool {
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: token, range: searchStart..<text.endIndex)
+        {
+            let beforeOK =
+                range.lowerBound == text.startIndex
+                || !isASCIIAlphanumeric(text[text.index(before: range.lowerBound)])
+            let afterOK =
+                range.upperBound == text.endIndex
+                || !isASCIIAlphanumeric(text[range.upperBound])
+            if beforeOK && afterOK {
+                return true
+            }
+            searchStart = text.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    private static func isASCIIAlphanumeric(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else {
+            return false
+        }
+        switch scalar.value {
+        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Sum the sizes of all weight files (.safetensors) in the directory.

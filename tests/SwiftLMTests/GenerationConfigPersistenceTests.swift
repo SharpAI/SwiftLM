@@ -153,6 +153,70 @@ final class GenerationConfigPersistenceTests: XCTestCase {
         XCTAssertEqual(json["enableThinking"] as? Bool, true)
     }
 
+    func testGenerationConfig_DecodeLegacyPayloadMissingNewerFields() throws {
+        // Payloads persisted by earlier app versions omit newer fields such as
+        // turboKV, streamExperts, enableMTP, and numMTPTokens. Decoding must
+        // preserve existing user settings and default missing fields rather than
+        // failing and resetting all preferences to .default.
+        let legacyJSON = """
+        {
+          "maxTokens": 4096,
+          "temperature": 0.35,
+          "topP": 0.9,
+          "topK": 40,
+          "minP": 0.05,
+          "repetitionPenalty": 1.15,
+          "enableThinking": true,
+          "prefillSize": 256,
+          "kvBits": 4,
+          "kvGroupSize": 32
+        }
+        """
+        let decoded = try JSONDecoder().decode(GenerationConfig.self, from: Data(legacyJSON.utf8))
+
+        XCTAssertEqual(decoded.maxTokens, 4096)
+        XCTAssertEqual(decoded.temperature, 0.35, accuracy: 1e-4)
+        XCTAssertEqual(decoded.topP, 0.9, accuracy: 1e-4)
+        XCTAssertEqual(decoded.topK, 40)
+        XCTAssertEqual(decoded.minP, 0.05, accuracy: 1e-4)
+        XCTAssertEqual(decoded.repetitionPenalty, 1.15, accuracy: 1e-4)
+        XCTAssertNil(decoded.seed)
+        XCTAssertTrue(decoded.enableThinking)
+        XCTAssertEqual(decoded.prefillSize, 256)
+        XCTAssertEqual(decoded.kvBits, 4)
+        XCTAssertEqual(decoded.kvGroupSize, 32)
+        XCTAssertFalse(decoded.turboKV)
+        XCTAssertFalse(decoded.streamExperts)
+        XCTAssertFalse(decoded.enableMTP)
+        XCTAssertEqual(decoded.numMTPTokens, 1)
+    }
+
+    func testGenerationConfig_DecodeEmptyObjectUsesDefaults() throws {
+        let decoded = try JSONDecoder().decode(GenerationConfig.self, from: Data("{}".utf8))
+        let defaults = GenerationConfig.default
+
+        XCTAssertEqual(decoded.maxTokens, defaults.maxTokens)
+        XCTAssertEqual(decoded.temperature, defaults.temperature, accuracy: 1e-4)
+        XCTAssertEqual(decoded.topP, defaults.topP, accuracy: 1e-4)
+        XCTAssertEqual(decoded.topK, defaults.topK)
+        XCTAssertEqual(decoded.minP, defaults.minP, accuracy: 1e-4)
+        XCTAssertEqual(decoded.repetitionPenalty, defaults.repetitionPenalty, accuracy: 1e-4)
+        XCTAssertNil(decoded.seed)
+        XCTAssertEqual(decoded.enableThinking, defaults.enableThinking)
+        XCTAssertEqual(decoded.prefillSize, defaults.prefillSize)
+        XCTAssertNil(decoded.kvBits)
+        XCTAssertEqual(decoded.kvGroupSize, defaults.kvGroupSize)
+        XCTAssertEqual(decoded.turboKV, defaults.turboKV)
+        XCTAssertEqual(decoded.streamExperts, defaults.streamExperts)
+        XCTAssertEqual(decoded.enableMTP, defaults.enableMTP)
+        XCTAssertEqual(decoded.numMTPTokens, defaults.numMTPTokens)
+    }
+
+    func testGenerationConfig_DecodeTypeMismatchStillThrows() {
+        let badJSON = #"{"maxTokens": "not-an-int"}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(GenerationConfig.self, from: Data(badJSON.utf8)))
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // MARK: - 3. Thinking mode — enable_thinking additionalContext
     // ═══════════════════════════════════════════════════════════════════

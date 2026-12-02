@@ -347,10 +347,21 @@ public enum ModelStorage {
             }
             // Collect all unique safetensors filenames
             let requiredFiles = Set(weightMap.values)
+            guard !requiredFiles.isEmpty else {
+                if logFailures { print("[ModelStorage] Integrity Check Failed: model.safetensors.index.json has empty weight_map") }
+                return false
+            }
             var totalShardBytes: Int64 = 0
             for file in requiredFiles {
+                guard !file.isEmpty else {
+                    if logFailures { print("[ModelStorage] Integrity Check Failed: Empty shard filename in model.safetensors.index.json") }
+                    return false
+                }
                 let filePath = snapshotDir.appendingPathComponent(file)
-                guard let size = fileSizeResolvingSymlink(filePath) else {
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: filePath.path, isDirectory: &isDir),
+                      !isDir.boolValue,
+                      let size = fileSizeResolvingSymlink(filePath) else {
                     if logFailures { print("[ModelStorage] Integrity Check Failed: Missing \(file)") }
                     return false
                 }
@@ -569,7 +580,7 @@ public enum ModelStorage {
         ) else { return [] }
 
         var findings: [(directory: URL, reason: String)] = []
-        for dir in contents where directoryExists(dir) && dir.lastPathComponent != "models" {
+        for dir in contents where directoryExists(dir) && dir.lastPathComponent.compare("models", options: [.caseInsensitive]) != .orderedSame {
             let candidates = containsModelConfig(dir)
                 ? [dir]
                 : ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])

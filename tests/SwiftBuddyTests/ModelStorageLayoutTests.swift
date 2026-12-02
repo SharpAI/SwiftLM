@@ -132,6 +132,47 @@ final class ModelStorageLayoutTests: XCTestCase {
         XCTAssertEqual(scannedIds(), [])
     }
 
+    func testShardedIndexWithEmptyWeightMapIsRejected() throws {
+        let dir = root.appendingPathComponent("mlx-community/EmptyIndex", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try #"{"model_type":"qwen3"}"#
+            .write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"metadata":{},"weight_map":{}}"#
+            .write(to: dir.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+
+        XCTAssertFalse(ModelStorage.isDownloaded("mlx-community/EmptyIndex"))
+        XCTAssertFalse(ModelStorage.validateLocalModelDirectory(dir))
+        XCTAssertEqual(scannedIds(), [])
+    }
+
+    func testShardedIndexWithEmptyShardFilenameIsRejected() throws {
+        let dir = root.appendingPathComponent("mlx-community/BlankShard", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try #"{"model_type":"qwen3"}"#
+            .write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"metadata":{},"weight_map":{"layer.0":""}}"#
+            .write(to: dir.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+
+        XCTAssertFalse(ModelStorage.isDownloaded("mlx-community/BlankShard"))
+        XCTAssertFalse(ModelStorage.validateLocalModelDirectory(dir))
+        XCTAssertEqual(scannedIds(), [])
+    }
+
+    func testDiagnosticsSkipUppercaseModelsWrapper() throws {
+        // On case-insensitive APFS, a capitalized "Models" wrapper is handled by
+        // scanDownloadedModels() and must also be skipped by diagnoseUnrecognizedDirectories().
+        try makeModel(at: "Models/mlx-community/Qwen3-4B-4bit")
+        // Add a config.json directly under Models/org (not a valid model dir) to ensure
+        // diagnoseUnrecognizedDirectories ignores the wrapper case-insensitively.
+        let orgDir = root.appendingPathComponent("Models/mlx-community", isDirectory: true)
+        try #"{"model_type":"qwen3"}"#
+            .write(to: orgDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories()
+        XCTAssertTrue(findings.isEmpty,
+                      "capitalized Models wrapper should be skipped; got: \(findings.map(\.directory.path))")
+    }
+
     func testUnrelatedDirectoriesAreIgnored() throws {
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent(".locks/models--x"), withIntermediateDirectories: true)

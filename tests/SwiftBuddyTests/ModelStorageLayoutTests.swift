@@ -132,6 +132,113 @@ final class ModelStorageLayoutTests: XCTestCase {
         XCTAssertEqual(scannedIds(), [])
     }
 
+    /// Ensures a directory's own inode byte size (`FileAttributeKey.size`) exceeds the
+    /// 1024-byte shard threshold so guard tests cannot pass accidentally via the size check.
+    private func inflateDirectorySizeAboveThreshold(_ dir: URL) throws {
+        for i in 0..<40 {
+            try Data().write(to: dir.appendingPathComponent("entry-\(i)"))
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: dir.path)
+        let dirSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        XCTAssertGreaterThan(dirSize, 1024, "expected directory metadata size > 1024 bytes, got \(dirSize)")
+    }
+
+    func testShardedIndexWithEmptyWeightMapIsRejected() throws {
+        let dir = root.appendingPathComponent("mlx-community/EmptyIndex", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try #"{"model_type":"qwen3"}"#
+            .write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"metadata":{},"weight_map":{}}"#
+            .write(to: dir.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+
+        XCTAssertFalse(ModelStorage.isDownloaded("mlx-community/EmptyIndex"))
+        XCTAssertFalse(ModelStorage.validateLocalModelDirectory(dir))
+        XCTAssertEqual(scannedIds(), [])
+
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories()
+        XCTAssertEqual(findings.count, 1)
+        XCTAssertEqual(findings.first?.directory.lastPathComponent, "EmptyIndex")
+        XCTAssertEqual(findings.first?.reason, "model.safetensors.index.json has an empty weight_map")
+    }
+
+    func testShardedIndexWithEmptyShardFilenameIsRejected() throws {
+        let dir = root.appendingPathComponent("mlx-community/BlankShard", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try #"{"model_type":"qwen3"}"#
+            .write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"metadata":{},"weight_map":{"layer.0":""}}"#
+            .write(to: dir.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+        // Inflate the directory inode size above 1024 bytes so the size check cannot mask
+        // the empty-name guard if it is removed; also assert the dedicated rejection reason.
+        try inflateDirectorySizeAboveThreshold(dir)
+
+        XCTAssertFalse(ModelStorage.isDownloaded("mlx-community/BlankShard"))
+        XCTAssertFalse(ModelStorage.validateLocalModelDirectory(dir))
+        XCTAssertEqual(scannedIds(), [])
+
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories()
+        XCTAssertEqual(findings.count, 1)
+        XCTAssertEqual(findings.first?.directory.lastPathComponent, "BlankShard")
+        XCTAssertEqual(findings.first?.reason, "model.safetensors.index.json contains an empty shard filename")
+    }
+
+    func testShardedIndexWithDirectoryShardTargetIsRejected() throws {
+        let dir = root.appendingPathComponent("mlx-community/DirShard", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try #"{"model_type":"qwen3"}"#
+            .write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        let shardName = "model-00001-of-00001.safetensors"
+        try #"{"metadata":{},"weight_map":{"layer.0":"\#(shardName)"}}"#
+            .write(to: dir.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+        let shardDir = dir.appendingPathComponent(shardName, isDirectory: true)
+        try FileManager.default.createDirectory(at: shardDir, withIntermediateDirectories: true)
+        // Inflate the shard directory inode size above 1024 bytes so removing the !isDir guard
+        // would falsely accept the directory as a valid weight file.
+        try inflateDirectorySizeAboveThreshold(shardDir)
+
+        XCTAssertFalse(ModelStorage.isDownloaded("mlx-community/DirShard"))
+        XCTAssertFalse(ModelStorage.validateLocalModelDirectory(dir))
+        XCTAssertEqual(scannedIds(), [])
+
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories()
+        XCTAssertEqual(findings.count, 1)
+        XCTAssertEqual(findings.first?.directory.lastPathComponent, "DirShard")
+        XCTAssertEqual(
+            findings.first?.reason,
+            "weight shard \(shardName) in model.safetensors.index.json is a directory, not a file"
+        )
+    }
+
+    func testDiagnosticsSkipUppercaseModelsWrapper() throws {
+        // On case-insensitive APFS, a capitalized "Models" wrapper is handled by
+        // scanDownloadedModels() and must also be skipped by diagnoseUnrecognizedDirectories().
+        try makeModel(at: "Models/mlx-community/Qwen3-4B-4bit")
+        // Add a config.json directly under Models/org (not a valid model dir) to ensure
+        // diagnoseUnrecognizedDirectories ignores the wrapper case-insensitively.
+        let orgDir = root.appendingPathComponent("Models/mlx-community", isDirectory: true)
+        try #"{"model_type":"qwen3"}"#
+            .write(to: orgDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories()
+        XCTAssertTrue(findings.isEmpty,
+                      "capitalized Models wrapper should be skipped; got: \(findings.map(\.directory.path))")
+    }
+
+    func testDiagnosticsReportsModelPlacedDirectlyUnderModelsDirectory() throws {
+        // A directory named "Models" that itself contains config.json is a model candidate
+        // rather than a HubApi wrapper, so diagnostics must report it instead of skipping it.
+        let modelsDir = root.appendingPathComponent("Models", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try #"{"model_type":"qwen3"}"#
+            .write(to: modelsDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories()
+        XCTAssertEqual(findings.count, 1)
+        XCTAssertEqual(findings.first?.directory.lastPathComponent, "Models")
+        XCTAssertTrue(findings.first?.reason.contains("no .safetensors weights") == true,
+                      "got: \(findings.first?.reason ?? "nil")")
+    }
+
     func testUnrelatedDirectoriesAreIgnored() throws {
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent(".locks/models--x"), withIntermediateDirectories: true)

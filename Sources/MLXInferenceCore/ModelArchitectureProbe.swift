@@ -83,12 +83,15 @@ public enum ModelArchitectureProbe {
         let modelType = config["model_type"] as? String
         let processorClass = preprocessor?["processor_class"] as? String
         let normalizedModelType = modelType?.lowercased().replacingOccurrences(of: ".", with: "_")
+        let hasVisionConfig = config["vision_config"] is [String: Any]
+        let hasImageProcessorType =
+            (preprocessor?["image_processor_type"] as? String).map { !$0.isEmpty } ?? false
 
         let supportsVision =
             (normalizedModelType.map { knownVisionModelTypes.contains($0) } ?? false)
             || (processorClass.map { knownVisionProcessors.contains($0) } ?? false)
-            || config["vision_config"] != nil
-            || preprocessor?["image_processor_type"] != nil
+            || hasVisionConfig
+            || hasImageProcessorType
 
         return ModelArchitectureInfo(
             modelType: modelType,

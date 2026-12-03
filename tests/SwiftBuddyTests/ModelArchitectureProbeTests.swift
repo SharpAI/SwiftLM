@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import MLXInferenceCore
 import MLXLMCommon
@@ -45,6 +46,89 @@ final class ModelArchitectureProbeTests: XCTestCase {
         XCTAssertEqual(info.modelType, "lfm2")
         XCTAssertNil(info.processorClass)
         XCTAssertFalse(info.supportsVision)
+    }
+
+    func testExplicitNullVisionConfigAndImageProcessorAreNotVision() async throws {
+        let directory = try makeTempModelDirectory(
+            config: """
+            {
+              "model_type": "qwen3_5_moe",
+              "vision_config": null
+            }
+            """,
+            preprocessor: """
+            {
+              "image_processor_type": null
+            }
+            """
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let info = try await ModelArchitectureProbe.inspect(
+            configuration: ModelConfiguration(directory: directory)
+        )
+
+        XCTAssertEqual(info.modelType, "qwen3_5_moe")
+        XCTAssertFalse(info.supportsVision)
+    }
+
+    func testEmptyImageProcessorTypeIsNotVision() async throws {
+        let directory = try makeTempModelDirectory(
+            config: """
+            {
+              "model_type": "gemma4"
+            }
+            """,
+            preprocessor: """
+            {
+              "image_processor_type": ""
+            }
+            """
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let info = try await ModelArchitectureProbe.inspect(
+            configuration: ModelConfiguration(directory: directory)
+        )
+
+        XCTAssertEqual(info.modelType, "gemma4")
+        XCTAssertFalse(info.supportsVision)
+    }
+
+    func testVisionConfigObjectOrImageProcessorTypeDetectsVision() async throws {
+        let dirWithConfig = try makeTempModelDirectory(
+            config: """
+            {
+              "model_type": "qwen3_5_moe",
+              "vision_config": {}
+            }
+            """
+        )
+        defer { try? FileManager.default.removeItem(at: dirWithConfig) }
+
+        let configInfo = try await ModelArchitectureProbe.inspect(
+            configuration: ModelConfiguration(directory: dirWithConfig)
+        )
+        XCTAssertTrue(configInfo.supportsVision)
+
+        let dirWithProcessor = try makeTempModelDirectory(
+            config: """
+            {
+              "model_type": "gemma4"
+            }
+            """,
+            preprocessor: """
+            {
+              "image_processor_type": "Gemma4ImageProcessor"
+            }
+            """
+        )
+        defer { try? FileManager.default.removeItem(at: dirWithProcessor) }
+
+        let processorInfo = try await ModelArchitectureProbe.inspect(
+            configuration: ModelConfiguration(directory: dirWithProcessor)
+        )
+        XCTAssertTrue(processorInfo.supportsVision)
     }
 
     private func makeTempModelDirectory(

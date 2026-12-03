@@ -340,43 +340,9 @@ public enum ModelStorage {
         // 1. Try to read model.safetensors.index.json
         let indexJsonPath = snapshotDir.appendingPathComponent("model.safetensors.index.json")
         if FileManager.default.fileExists(atPath: indexJsonPath.path) {
-            guard let data = try? Data(contentsOf: indexJsonPath),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let weightMap = json["weight_map"] as? [String: String] else {
-                return false
-            }
-            // Collect all unique safetensors filenames
-            let requiredFiles = Set(weightMap.values)
-            guard !requiredFiles.isEmpty else {
-                if logFailures { print("[ModelStorage] Integrity Check Failed: model.safetensors.index.json has empty weight_map") }
-                return false
-            }
-            var totalShardBytes: Int64 = 0
-            for file in requiredFiles {
-                guard !file.isEmpty else {
-                    if logFailures { print("[ModelStorage] Integrity Check Failed: Empty shard filename in model.safetensors.index.json") }
-                    return false
-                }
-                let filePath = snapshotDir.appendingPathComponent(file)
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: filePath.path, isDirectory: &isDir),
-                      !isDir.boolValue,
-                      let size = fileSizeResolvingSymlink(filePath) else {
-                    if logFailures { print("[ModelStorage] Integrity Check Failed: Missing \(file)") }
-                    return false
-                }
-                guard size > 1024 else {
-                    if logFailures { print("[ModelStorage] Integrity Check Failed: \(file) is too small (\(size) bytes)") }
-                    return false
-                }
-                totalShardBytes += size
-            }
-
-            if let metadata = json["metadata"] as? [String: Any],
-               let expectedTensorBytes = int64Value(metadata["total_size"]),
-               totalShardBytes < expectedTensorBytes {
-                if logFailures {
-                    print("[ModelStorage] Integrity Check Failed: shard bytes \(totalShardBytes) below index total_size \(expectedTensorBytes)")
+            if let error = shardedIndexValidationError(at: indexJsonPath, in: snapshotDir) {
+                if logFailures, let logMessage = error.logMessage {
+                    print("[ModelStorage] Integrity Check Failed: \(logMessage)")
                 }
                 return false
             }
@@ -391,6 +357,69 @@ public enum ModelStorage {
 
         if logFailures { print("[ModelStorage] Integrity Check Failed: No safetensors found in \(snapshotDir.path)") }
         return false
+    }
+
+    private static func shardedIndexValidationError(
+        at indexJsonPath: URL,
+        in snapshotDir: URL
+    ) -> (logMessage: String?, diagnosticReason: String)? {
+        guard let data = try? Data(contentsOf: indexJsonPath),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let weightMap = json["weight_map"] as? [String: String] else {
+            return (
+                logMessage: nil,
+                diagnosticReason: "model.safetensors.index.json is invalid or missing weight_map"
+            )
+        }
+        // Collect all unique safetensors filenames
+        let requiredFiles = Set(weightMap.values)
+        guard !requiredFiles.isEmpty else {
+            return (
+                logMessage: "model.safetensors.index.json has empty weight_map",
+                diagnosticReason: "model.safetensors.index.json has an empty weight_map"
+            )
+        }
+        if requiredFiles.contains(where: { $0.isEmpty }) {
+            return (
+                logMessage: "Empty shard filename in model.safetensors.index.json",
+                diagnosticReason: "model.safetensors.index.json contains an empty shard filename"
+            )
+        }
+        var totalShardBytes: Int64 = 0
+        for file in requiredFiles.sorted() {
+            let filePath = snapshotDir.appendingPathComponent(file)
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: filePath.path, isDirectory: &isDir)
+            if exists && isDir.boolValue {
+                return (
+                    logMessage: "\(file) is a directory, not a file",
+                    diagnosticReason: "weight shard \(file) in model.safetensors.index.json is a directory, not a file"
+                )
+            }
+            guard exists, let size = fileSizeResolvingSymlink(filePath) else {
+                return (
+                    logMessage: "Missing \(file)",
+                    diagnosticReason: "weight files missing or truncated relative to model.safetensors.index.json"
+                )
+            }
+            guard size > 1024 else {
+                return (
+                    logMessage: "\(file) is too small (\(size) bytes)",
+                    diagnosticReason: "weight files missing or truncated relative to model.safetensors.index.json"
+                )
+            }
+            totalShardBytes += size
+        }
+
+        if let metadata = json["metadata"] as? [String: Any],
+           let expectedTensorBytes = int64Value(metadata["total_size"]),
+           totalShardBytes < expectedTensorBytes {
+            return (
+                logMessage: "shard bytes \(totalShardBytes) below index total_size \(expectedTensorBytes)",
+                diagnosticReason: "weight files missing or truncated relative to model.safetensors.index.json"
+            )
+        }
+        return nil
     }
 
     public static func readModelConfig(for modelId: String) -> [String: Any]? {
@@ -580,7 +609,9 @@ public enum ModelStorage {
         ) else { return [] }
 
         var findings: [(directory: URL, reason: String)] = []
-        for dir in contents where directoryExists(dir) && dir.lastPathComponent.compare("models", options: [.caseInsensitive]) != .orderedSame {
+        for dir in contents where directoryExists(dir) &&
+            !(dir.lastPathComponent.compare("models", options: [.caseInsensitive]) == .orderedSame
+              && !containsModelConfig(dir)) {
             let candidates = containsModelConfig(dir)
                 ? [dir]
                 : ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
@@ -632,7 +663,10 @@ public enum ModelStorage {
             }
             return "sharded weights present but model.safetensors.index.json is missing"
         }
-        return "weight files missing or truncated relative to model.safetensors.index.json"
+        if let indexError = shardedIndexValidationError(at: indexPath, in: directory) {
+            return indexError.diagnosticReason
+        }
+        return "model.safetensors.index.json is present but the model still failed verification"
     }
 
     private static func addScannedModelIfDownloaded(

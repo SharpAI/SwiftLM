@@ -469,7 +469,9 @@ enum ModelProfiler {
             (["3bit", "3-bit", "q3", "iq3"], 3),
             (["4bit", "4-bit", "q4", "iq4", "int4", "fp4", "mxfp4", "nvfp4"], 4),
             (["6bit", "6-bit", "q6"], 6),
-            (["8bit", "8-bit", "q8", "int8", "fp8", "mxfp8"], 8),
+            // No bare "fp8": official FP8 checkpoints (e.g. Qwen3.6-27B-FP8) are
+            // dequantized to bfloat16 at load, so they must be planned as 16-bit.
+            (["8bit", "8-bit", "q8", "int8", "mxfp8"], 8),
             (["16bit", "16-bit", "bf16", "fp16", "f16"], 16),
             (["32bit", "32-bit", "fp32", "f32"], 32),
         ]
@@ -483,16 +485,38 @@ enum ModelProfiler {
     }
 
     private static func hasIsolatedToken(_ token: String, in text: String) -> Bool {
+        // Tags are often written with a short tail: "4bits", "4bitDWQ", "int8sym", "q4km".
+        let isBitTag = token.hasSuffix("bit")
+        let tails: [String]
+        if isBitTag {
+            tails = ["", "s", "dwq"]
+        } else if token.hasPrefix("int") {
+            tails = ["", "sym"]
+        } else if token.hasPrefix("q") {
+            tails = ["", "km", "ks"]
+        } else {
+            tails = [""]
+        }
+
         var searchStart = text.startIndex
         while searchStart < text.endIndex,
               let range = text.range(of: token, range: searchStart..<text.endIndex)
         {
-            let beforeOK =
-                range.lowerBound == text.startIndex
-                || !isASCIIAlphanumeric(text[text.index(before: range.lowerBound)])
-            let afterOK =
-                range.upperBound == text.endIndex
-                || !isASCIIAlphanumeric(text[range.upperBound])
+            // A "bit" tag may follow letters ("qwen4bit") but never a digit
+            // ("16bit" is not "6bit"). Other tags need a non-alphanumeric before.
+            let beforeOK: Bool
+            if range.lowerBound == text.startIndex {
+                beforeOK = true
+            } else {
+                let previous = text[text.index(before: range.lowerBound)]
+                beforeOK = isBitTag ? !previous.isNumber : !isASCIIAlphanumeric(previous)
+            }
+            let rest = text[range.upperBound...]
+            let afterOK = tails.contains { tail in
+                guard rest.hasPrefix(tail) else { return false }
+                guard let next = rest.dropFirst(tail.count).first else { return true }
+                return !isASCIIAlphanumeric(next)
+            }
             if beforeOK && afterOK {
                 return true
             }

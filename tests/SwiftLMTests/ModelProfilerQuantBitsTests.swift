@@ -182,4 +182,37 @@ final class ModelProfilerQuantBitsTests: XCTestCase {
         XCTAssertEqual(try profile(config: minimalConfig, modelId: "org/Model-mxfp4").quantBits, 4)
         XCTAssertEqual(try profile(config: minimalConfig, modelId: "/Users/user/models/Qwen3.5-397B-A17B-mxfp8-grp32").quantBits, 8)
     }
+
+    func testBareFP8TagIsPlannedAsSixteenBit() throws {
+        let config = """
+        {
+            "model_type": "qwen3_5",
+            "text_config": { "num_hidden_layers": 64, "hidden_size": 5120, "num_attention_heads": 40 },
+            "quantization_config": { "quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128] }
+        }
+        """
+
+        XCTAssertEqual(try profile(config: config, modelId: "Qwen/Qwen3.6-27B-FP8").quantBits, 16)
+        XCTAssertEqual(try profile(config: config, modelId: "mlx-community/Qwen3.6-27B-FP8-4bit").quantBits, 4)
+    }
+
+    func testTagsWithShortTailsAreRecognized() throws {
+        let minimalConfig = """
+        {
+            "model_type": "llama",
+            "num_hidden_layers": 32,
+            "hidden_size": 4096,
+            "num_attention_heads": 32
+        }
+        """
+
+        XCTAssertEqual(try profile(config: minimalConfig, modelId: "mlx-community/Qwen3-4B-4bits").quantBits, 4)
+        XCTAssertEqual(try profile(config: minimalConfig, modelId: "org/Model-8bits").quantBits, 8)
+        XCTAssertEqual(try profile(config: minimalConfig, modelId: "org/Model-4bitDWQ").quantBits, 4)
+        XCTAssertEqual(try profile(config: minimalConfig, modelId: "/Users/user/models/qwen4bit").quantBits, 4)
+        XCTAssertEqual(try profile(config: minimalConfig, modelId: "org/Model-int8sym").quantBits, 8)
+        XCTAssertEqual(try profile(config: minimalConfig, modelId: "org/model-q4km").quantBits, 4)
+        XCTAssertEqual(try profile(config: minimalConfig, modelId: "org/Model-14bit").quantBits, 16)
+        XCTAssertEqual(try profile(config: minimalConfig, modelId: "org/BitNet-2bitnet").quantBits, 16)
+    }
 }

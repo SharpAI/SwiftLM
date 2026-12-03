@@ -2650,8 +2650,8 @@ func handleChatCompletion(
 
     // ── Acquire slot (concurrency limiter) ──
     await semaphore.wait()
-    let slot = GenerationSlot(semaphore: semaphore)
     await stats.requestStarted()
+    let slot = GenerationSlot(semaphore: semaphore, stats: stats)
     let genStart = Date()
 
     // Pass enable_thinking to the Jinja chat template via additionalContext.
@@ -2712,8 +2712,8 @@ func handleChatCompletion(
             tokenizer: await container.tokenizer, parameters: params)
     } catch let error as ThinkingBudgetError {
         print("srv  slot_reject: id 0 | thinking budget: \(error.errorDescription ?? "invalid")")
+        await slot.finishStats(fallback: stats)
         slot.release()
-        await stats.requestFinished(tokens: 0, duration: 0)
         return Response(
             status: .badRequest, headers: jsonHeaders(),
             body: .init(byteBuffer: ByteBuffer(string: thinkingBudgetErrorBody(error))))
@@ -3373,6 +3373,7 @@ func handleChatStreaming(
         } catch {
             _ = cont.yield(sseErrorChunk(error))
             _ = cont.yield("data: [DONE]\r\n\r\n")
+            await slot.finishStats(fallback: stats)
             cont.finish()
             return
         }
@@ -3662,9 +3663,9 @@ func handleChatStreaming(
                                     finishReason: nil))
             }
         }
-        cont.finish()
         let duration = Date().timeIntervalSince(genStart)
-        await stats.requestFinished(tokens: completionTokenCount, duration: duration)
+        await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
+        cont.finish()
     }
     // If the client disconnects, Hummingbird tears down the response body,
     // terminating sseStream — cancel the consumer so the generation loop stops
@@ -3764,7 +3765,7 @@ func handleChatNonStreaming(
     let postMemSnap = MemoryUtils.snapshot()
     print("srv  slot done: id 0 | gen_tokens=\(completionTokenCount) | OS_RAM=\(String(format: "%.1f", postMemSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", postMemSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", postMemSnap.gpu))GB")
     let duration = Date().timeIntervalSince(genStart)
-    await stats.requestFinished(tokens: completionTokenCount, duration: duration)
+    await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
     slot.release()
 
     // ── Apply stop sequences to final text ──
@@ -3926,8 +3927,8 @@ func handleTextCompletion(
     let params = generateParams
 
     await semaphore.wait()
-    let slot = GenerationSlot(semaphore: semaphore)
     await stats.requestStarted()
+    let slot = GenerationSlot(semaphore: semaphore, stats: stats)
     let genStart = Date()
 
     let userInput = UserInput(prompt: compReq.prompt)
@@ -4029,6 +4030,7 @@ func handleTextStreaming(
         } catch {
             _ = cont.yield(sseErrorChunk(error))
             _ = cont.yield("data: [DONE]\n\n")
+            await slot.finishStats(fallback: stats)
             cont.finish()
             return
         }
@@ -4118,9 +4120,9 @@ func handleTextStreaming(
             cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil))
             heldStopTail = ""
         }
-        cont.finish()
         let duration = Date().timeIntervalSince(genStart)
-        await stats.requestFinished(tokens: completionTokenCount, duration: duration)
+        await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
+        cont.finish()
     }
     cont.onTermination = { _ in consumerTask.cancel() }
     return Response(
@@ -4172,7 +4174,7 @@ func handleTextNonStreaming(
         }
     }
     let duration = Date().timeIntervalSince(genStart)
-    await stats.requestFinished(tokens: completionTokenCount, duration: duration)
+    await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
     slot.release()
 
     // Same mapping as handleChatNonStreaming (#227). This path used to hardcode "stop",
@@ -4247,21 +4249,24 @@ actor AsyncSemaphore {
     }
 }
 
-/// Holds one slot acquired from ``AsyncSemaphore`` and guarantees it is
-/// released exactly once — whichever of an explicit `release()` or `deinit`
-/// fires first.
+/// Holds one slot acquired from ``AsyncSemaphore`` (and optionally the paired
+/// ``ServerStats`` active-request entry) and guarantees each is released/finished
+/// exactly once — whichever of an explicit call or `deinit` fires first.
 ///
-/// Without this, any `throw` after `semaphore.wait()` (e.g. `container.prepare`
-/// or `container.perform` failing) skipped every `signal()` call site and
-/// permanently leaked the slot; with the default `--parallel 1` a single failed
-/// request wedged the server for all subsequent generations until restart.
+/// Without this, any `throw` after `semaphore.wait()` / `stats.requestStarted()`
+/// (e.g. `container.prepare` or `startGeneration` failing) skipped the cleanup call
+/// sites, permanently leaking the semaphore slot (wedging `--parallel 1`) and the
+/// `swiftlm_requests_active` gauge on `/metrics`.
 final class GenerationSlot: @unchecked Sendable {
     private let semaphore: AsyncSemaphore
+    private let stats: ServerStats?
     private let lock = NSLock()
     private var released = false
+    private var statsFinished = false
 
-    init(semaphore: AsyncSemaphore) {
+    init(semaphore: AsyncSemaphore, stats: ServerStats? = nil) {
         self.semaphore = semaphore
+        self.stats = stats
     }
 
     func release() {
@@ -4277,8 +4282,28 @@ final class GenerationSlot: @unchecked Sendable {
         Task { await sem.signal() }
     }
 
+    /// Records the request as finished in the slot's `ServerStats` (or `fallback`
+    /// when constructed without `stats`), at most once.
+    func finishStats(fallback: ServerStats? = nil, tokens: Int = 0, duration: TimeInterval = 0) async {
+        guard let target = stats ?? fallback else { return }
+        lock.lock()
+        let first = !statsFinished
+        statsFinished = true
+        lock.unlock()
+        guard first else { return }
+        await target.requestFinished(tokens: tokens, duration: duration)
+    }
+
     deinit {
         release()
+        guard let stats else { return }
+        lock.lock()
+        let first = !statsFinished
+        statsFinished = true
+        lock.unlock()
+        guard first else { return }
+        let s = stats
+        Task { await s.requestFinished(tokens: 0, duration: 0) }
     }
 }
 
@@ -4652,8 +4677,8 @@ func thinkingBudgetErrorBody(_ error: ThinkingBudgetError) -> String {
 func rejectLongPrompt(promptTokens: Int, limit: Int?, slot: GenerationSlot, stats: ServerStats) async -> Response? {
     guard let limit, let body = promptTooLongBody(promptTokens: promptTokens, limit: limit) else { return nil }
     print("srv  slot_reject: id 0 | prompt=\(promptTokens)t exceeds max_prompt_tokens=\(limit)")
+    await slot.finishStats(fallback: stats)
     slot.release()
-    await stats.requestFinished(tokens: 0, duration: 0)
     return Response(status: .badRequest, headers: jsonHeaders(), body: .init(byteBuffer: ByteBuffer(string: body)))
 }
 

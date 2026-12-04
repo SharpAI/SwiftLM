@@ -8,12 +8,18 @@
 # leftover files that interfere with a retry or fallback release build.
 #
 # Usage:
-#   ci-verify-artifact.sh [--on-missing fail|retry|fallback] [--binary-only] <dir>
+#   ci-verify-artifact.sh [--on-missing fail|retry|fallback] [--binary-only]
+#                         [--download-ok true|false] <dir>
+#
+# <dir> must be a .build/release directory: it is deleted when verification fails.
+# --download-ok false rejects whatever files are present, because a failed or
+# unfinished download can leave truncated, non-empty files behind.
 
 set -euo pipefail
 
 ON_MISSING="fail"
 BINARY_ONLY="false"
+DOWNLOAD_OK="true"
 DIR=""
 
 while [ "$#" -gt 0 ]; do
@@ -24,6 +30,14 @@ while [ "$#" -gt 0 ]; do
                 exit 2
             fi
             ON_MISSING="$2"
+            shift 2
+            ;;
+        --download-ok)
+            if [ "$#" -lt 2 ]; then
+                echo "::error::--download-ok requires a value (true|false)"
+                exit 2
+            fi
+            DOWNLOAD_OK="$2"
             shift 2
             ;;
         --binary-only)
@@ -53,14 +67,23 @@ case "$ON_MISSING" in
         ;;
 esac
 
+case "$DOWNLOAD_OK" in
+    true|false) ;;
+    *)
+        echo "::error::invalid --download-ok value: '$DOWNLOAD_OK' (expected true|false)"
+        exit 2
+        ;;
+esac
+
 # Strip trailing slashes while preserving "/" so unsafe paths are rejected cleanly.
 while [ "${#DIR}" -gt 1 ] && [ "${DIR%/}" != "$DIR" ]; do
     DIR="${DIR%/}"
 done
 
 case "$DIR" in
-    ""|"/"|"."|"..")
-        echo "::error::refusing to verify or clean unsafe artifact directory: '$DIR'"
+    .build/release|*/.build/release) ;;
+    *)
+        echo "::error::refusing to verify or clean artifact directory (must end in .build/release): '$DIR'"
         exit 2
         ;;
 esac
@@ -89,7 +112,15 @@ if [ "$BINARY_ONLY" != "true" ]; then
     fi
 fi
 
-if [ -z "$missing" ]; then
+reason=""
+if [ -n "$missing" ]; then
+    reason="missing: $missing"
+fi
+if [ "$DOWNLOAD_OK" != "true" ]; then
+    reason="download step failed or did not finish${reason:+; $reason}"
+fi
+
+if [ -z "$reason" ]; then
     chmod +x "$BIN_PATH"
     if [ "$BINARY_ONLY" = "true" ]; then
         ls -lh "$BIN_PATH"
@@ -112,18 +143,18 @@ emit_output false
 
 case "$ON_MISSING" in
     retry)
-        echo "::warning::swiftlm-architecture download did not produce required artifact file(s) ($missing); cleaned $DIR for retry"
+        echo "::warning::swiftlm-architecture download did not produce required artifact file(s) ($reason); cleaned $DIR for retry"
         exit 0
         ;;
     fallback)
-        echo "::warning::swiftlm-architecture download did not produce required artifact file(s) ($missing) after retry; cleaned $DIR before fallback build"
+        echo "::warning::swiftlm-architecture download did not produce required artifact file(s) ($reason) after retry; cleaned $DIR before fallback build"
         exit 0
         ;;
     fail)
         if [ "$BINARY_ONLY" = "true" ]; then
-            echo "::error::fallback release build did not produce $BIN_PATH (missing: $missing)"
+            echo "::error::fallback release build did not produce $BIN_PATH ($reason)"
         else
-            echo "::error::swiftlm-architecture download did not produce $BIN_PATH and $METALLIB_PATH (missing: $missing). If the artifact expired (retention-days: 1), re-run build_and_unit_test."
+            echo "::error::swiftlm-architecture download did not produce $BIN_PATH and $METALLIB_PATH ($reason). If the artifact expired (retention-days: 1), re-run build_and_unit_test."
         fi
         exit 1
         ;;

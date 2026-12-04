@@ -21,6 +21,8 @@ jobs:
   build_and_unit_test:
     runs-on: macos-15
     timeout-minutes: 40
+    outputs:
+      artifact-checksums-sha256: ${{ steps.artifact_checksums.outputs.checksums_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,6 +81,12 @@ jobs:
 
       - name: SwiftLM Server Tests (Streaming & SSE)
         run: swift test --skip-build --filter SwiftLMTests --disable-swift-testing
+
+      - name: Write Binary Artifact Checksums
+        id: artifact_checksums
+        run: |
+          chmod +x scripts/ci-verify-artifact.sh
+          scripts/ci-verify-artifact.sh --write-checksums .build/release
 
       - name: Upload Binary Artifact
         uses: actions/upload-artifact@v4
@@ -166,9 +174,10 @@ jobs:
         id: verify_artifact_1
         env:
           DL_OK: ${{ steps.download_1.outcome == 'success' && steps.download_1.outputs.download-path != '' }}
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build_and_unit_test.outputs.artifact-checksums-sha256 }}
         run: |
           chmod +x scripts/ci-verify-artifact.sh
-          scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --on-missing retry .build/release
+          scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --verify-checksums --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" --on-missing retry .build/release
 
       - name: Wait before retrying binary artifact download
         if: steps.verify_artifact_1.outputs.ready != 'true'
@@ -187,7 +196,8 @@ jobs:
         if: steps.verify_artifact_1.outputs.ready != 'true'
         env:
           DL_OK: ${{ steps.download_2.outcome == 'success' && steps.download_2.outputs.download-path != '' }}
-        run: scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --on-missing fail .build/release
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build_and_unit_test.outputs.artifact-checksums-sha256 }}
+        run: scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --verify-checksums --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" --on-missing fail .build/release
 
       # The key is per-modality and derived from the test script, so changing the model a
       # test loads rotates the key automatically. The previous static
@@ -634,9 +644,10 @@ jobs:
         id: verify_artifact_1
         env:
           DL_OK: ${{ steps.download_1.outcome == 'success' && steps.download_1.outputs.download-path != '' }}
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build_and_unit_test.outputs.artifact-checksums-sha256 }}
         run: |
           chmod +x scripts/ci-verify-artifact.sh
-          scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --on-missing retry .build/release
+          scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --verify-checksums --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" --on-missing retry .build/release
 
       - name: Wait before retrying binary artifact download
         if: steps.verify_artifact_1.outputs.ready != 'true'
@@ -656,7 +667,8 @@ jobs:
         if: steps.verify_artifact_1.outputs.ready != 'true'
         env:
           DL_OK: ${{ steps.download_2.outcome == 'success' && steps.download_2.outputs.download-path != '' }}
-        run: scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --on-missing fallback .build/release
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build_and_unit_test.outputs.artifact-checksums-sha256 }}
+        run: scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --verify-checksums --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" --on-missing fallback .build/release
 
       - name: Select Xcode 26 (Swift 6.2)
         if: steps.verify_artifact_1.outputs.ready != 'true' && steps.verify_artifact_2.outputs.ready != 'true'

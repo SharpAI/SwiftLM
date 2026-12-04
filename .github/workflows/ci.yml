@@ -59,6 +59,11 @@ jobs:
           clang++ -std=c++17 -O2 -o /tmp/tq_test tests/test_turbo_quant.cpp
           /tmp/tq_test
 
+      - name: CI artifact verification script tests
+        run: |
+          chmod +x scripts/ci-verify-artifact.sh tests/test-ci-verify-artifact.sh
+          tests/test-ci-verify-artifact.sh
+
       - name: Build Test Harness
         run: swift build --build-tests
 
@@ -151,12 +156,32 @@ jobs:
       
       - name: Download Binary Artifact
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           name: swiftlm-architecture
           path: .build/release/
-          
-      - name: Restore Architecture Privileges
-        run: chmod +x .build/release/SwiftLM
+
+      - name: Verify Binary Artifact
+        id: verify_artifact_1
+        run: |
+          chmod +x scripts/ci-verify-artifact.sh
+          scripts/ci-verify-artifact.sh --on-missing retry .build/release
+
+      - name: Wait before retrying binary artifact download
+        if: steps.verify_artifact_1.outputs.ready != 'true'
+        run: sleep 10
+
+      - name: Retry Download Binary Artifact
+        if: steps.verify_artifact_1.outputs.ready != 'true'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: swiftlm-architecture
+          path: .build/release/
+
+      - name: Verify Binary Artifact (after retry)
+        if: steps.verify_artifact_1.outputs.ready != 'true'
+        run: scripts/ci-verify-artifact.sh --on-missing fail .build/release
 
       # The key is per-modality and derived from the test script, so changing the model a
       # test loads rotates the key automatically. The previous static
@@ -593,21 +618,44 @@ jobs:
 
       - name: Download Binary Artifact
         uses: actions/download-artifact@v4
-        continue-on-error: true   # fall back to building if artifact expired
+        continue-on-error: true   # retry or fall back to building if download fails / expires
         with:
           name: swiftlm-architecture
           path: .build/release/
 
+      - name: Verify Binary Artifact
+        id: verify_artifact_1
+        run: |
+          chmod +x scripts/ci-verify-artifact.sh
+          scripts/ci-verify-artifact.sh --on-missing retry .build/release
+
+      - name: Wait before retrying binary artifact download
+        if: steps.verify_artifact_1.outputs.ready != 'true'
+        run: sleep 10
+
+      - name: Retry Download Binary Artifact
+        if: steps.verify_artifact_1.outputs.ready != 'true'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: swiftlm-architecture
+          path: .build/release/
+
+      - name: Verify Binary Artifact (after retry)
+        id: verify_artifact_2
+        if: steps.verify_artifact_1.outputs.ready != 'true'
+        run: scripts/ci-verify-artifact.sh --on-missing fallback .build/release
+
       - name: Select Xcode 26 (Swift 6.2)
-        if: hashFiles('.build/release/SwiftLM') == ''
+        if: steps.verify_artifact_1.outputs.ready != 'true' && steps.verify_artifact_2.outputs.ready != 'true'
         run: sudo xcode-select -s /Applications/Xcode_26.3.app
 
       - name: Build (Release) if artifact missing
+        if: steps.verify_artifact_1.outputs.ready != 'true' && steps.verify_artifact_2.outputs.ready != 'true'
         run: |
-          if [ ! -f ".build/release/SwiftLM" ]; then
-            swift build -c release
-          fi
-          chmod +x .build/release/SwiftLM
+          rm -rf .build/release
+          swift build -c release
+          scripts/ci-verify-artifact.sh --binary-only --on-missing fail .build/release
 
       - name: Install MLX Metal library
         run: |

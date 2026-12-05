@@ -64,15 +64,18 @@ jobs:
           chmod +x scripts/ci-verify-artifact.sh tests/test-ci-verify-artifact.sh
           tests/test-ci-verify-artifact.sh
 
+      - name: CI MLX metallib script tests
+        run: bash tests/test-ci-mlx-metallib.sh
+
       - name: Build Test Harness
         run: swift build --build-tests
 
       - name: Install MLX Metal library
         run: |
-          python3 -m venv /tmp/mlx_venv
-          /tmp/mlx_venv/bin/pip install --quiet mlx
-          cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib .build/release/
-          find .build -type d -name "MacOS" -exec cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib {}/ \;
+          # Pinned to the MLX release of the mlx-swift checkout (see the script).
+          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
+          cp "$MLX_LIB" .build/release/
+          find .build -type d -name "MacOS" -exec cp "$MLX_LIB" {}/ \;
 
       - name: SwiftBuddy Tests (MemPalace & Lifecycle)
         run: swift test --skip-build --filter SwiftBuddyTests --disable-swift-testing
@@ -671,9 +674,10 @@ jobs:
 
       - name: Install MLX Metal library
         run: |
-          python3 -m venv /tmp/mlx_venv
-          /tmp/mlx_venv/bin/pip install --quiet mlx huggingface_hub hf
-          cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib .build/release/
+          # Pinned to the MLX release of the mlx-swift checkout (see the script).
+          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
+          cp "$MLX_LIB" .build/release/
+          /tmp/mlx_venv/bin/pip install --quiet huggingface_hub hf
 
       - name: Cache MLX models (2B main + 0.8B draft)
         uses: actions/cache@v4

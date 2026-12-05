@@ -29,6 +29,31 @@ final class ModelArchitectureProbeTests: XCTestCase {
         XCTAssertTrue(info.supportsVision)
     }
 
+    /// qwen4_exp checkpoints ship a `vision_config`, but only a language-model implementation exists.
+    func testTextOnlyModelTypeWithVisionConfigIsNotVision() async throws {
+        let directory = try makeTempModelDirectory(
+            config: """
+            {
+              "model_type": "qwen4_exp",
+              "vision_config": { "model_type": "qwen4_exp" }
+            }
+            """,
+            preprocessor: """
+            {
+              "image_processor_type": "Qwen2VLImageProcessorFast"
+            }
+            """
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let info = try await ModelArchitectureProbe.inspect(
+            configuration: ModelConfiguration(directory: directory)
+        )
+
+        XCTAssertEqual(info.modelType, "qwen4_exp")
+        XCTAssertFalse(info.supportsVision)
+    }
+
     func testLeavesTextModelAsNonVision() async throws {
         let directory = try makeTempModelDirectory(
             config: """

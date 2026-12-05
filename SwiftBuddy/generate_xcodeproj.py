@@ -96,6 +96,7 @@ core_sources = [
     ("../Sources/MLXInferenceCore/HFModelSearch.swift",        uid(), uid()),
     ("../Sources/MLXInferenceCore/ModelArchitectureProbe.swift", uid(), uid()),
     ("../Sources/MLXInferenceCore/InferenceEngine.swift",      uid(), uid()),
+    ("../Sources/MLXInferenceCore/InlineReasoning.swift",      uid(), uid()),
     ("../Sources/MLXInferenceCore/SSDStreamingRecovery.swift", uid(), uid()),
 ]
 

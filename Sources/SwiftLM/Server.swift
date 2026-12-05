@@ -1078,7 +1078,13 @@ struct MLXServer: AsyncParsableCommand {
         let speculativeDecodingRequested = self.draftModel != nil || self.dflash || self.mtp
         let autoDetectedVision = !self.audio && architecture.supportsVision
             && !speculativeDecodingRequested && !self.noVision
-        var isVision = self.vision || autoDetectedVision
+        // A text-only model type has no VLM or audio implementation to load, so --vision and
+        // --audio cannot be honoured for it; load it as a language model and say so.
+        let textOnlyModel = architecture.modelType.map { ModelArchitectureProbe.textOnlyModelTypes.contains($0) } ?? false
+        if textOnlyModel, self.vision || self.audio {
+            print("[SwiftLM] Note: \(architecture.modelType ?? "unknown") is implemented as a text-only model; ignoring --vision/--audio and loading as a text-only LLM.")
+        }
+        var isVision = (self.vision || autoDetectedVision) && !textOnlyModel
         if architecture.supportsVision, !self.vision, !self.audio, speculativeDecodingRequested {
             print(
                 "[SwiftLM] Note: \(architecture.modelType ?? "unknown") reports vision support, but speculative/MTP decoding was requested; loading as a text-only LLM."
@@ -1102,7 +1108,7 @@ struct MLXServer: AsyncParsableCommand {
         let tracker = ProgressTracker(modelId: resolvedModelId)
         defer { tracker.finish() }
         
-        let isAudio = self.audio
+        let isAudio = self.audio && !textOnlyModel
         phase = .mainModelLoad
         if isVision && isAudio {
             print("[SwiftLM] Loading Omni-Language Model (Text + Vision + Audio)...")
@@ -1333,6 +1339,13 @@ struct MLXServer: AsyncParsableCommand {
                 let total = partitionPlan?.totalLayers ?? actual
                 let cpuCount = total - actual
                 print("[SwiftLM] 🔀 Layer split active: \(actual) GPU / \(cpuCount) CPU")
+                if splitMayUseCPU(requested: gpuCount, applied: actual, expertStreaming: ExpertStreamingConfig.shared.isEnabled),
+                    !cpuKernelCompilerAvailable()
+                {
+                    MLX.compile(enable: false)
+                    print("[SwiftLM] ⚠️  No C++ compiler (g++) found, which CPU layers need for compiled MLX functions; running with MLX compile disabled.")
+                    print("[SwiftLM]    Install the Command Line Tools (xcode-select --install) to enable it.")
+                }
                 if modelIsMoE && cpuCount > 0 {
                     // CPU-resident MoE layers run the quantized expert matmuls on a
                     // single core (~0.4 tok/s prefill on Gemma 4 26B-A4B, see #176).
@@ -2800,13 +2813,10 @@ func handleChatCompletion(
 
     // ── Cache-aware generation (standard path) ──
     let (stream, onPrefillDone) = try await container.perform { context -> (AsyncStream<Generation>, (() async -> Void)?) in
-        // mlx-swift-lm can route a model's thinking into separate `.reasoning` events, with the
-        // delimiters removed. This server splits `<think>…</think>` out of `.chunk` text itself
-        // (`ThinkingStateTracker`) and maps it to `reasoning_content`, so the generation loop is
-        // given a context without a reasoning protocol and keeps emitting the text inline. The
-        // thinking budget above still reads the real config from the container.
-        var context = context
-        context.configuration.reasoningConfig = nil
+        // Thinking stays inline: this server splits `<think>…</think>` out of `.chunk` text itself
+        // (`ThinkingStateTracker`) and maps it to `reasoning_content`. The thinking budget above
+        // still reads the real config from the container.
+        let context = context.withInlineReasoning
         let cache = try context.model.newCache(parameters: params)
 
         // ── TurboQuant: enable 3-bit KV compression on every KVCacheSimple layer ──
@@ -3943,13 +3953,19 @@ func handleTextCompletion(
     }
 
     let modelId = config.modelId
+    // Thinking stays inline in the completion text; see `withInlineReasoning`.
+    let generateText: () async throws -> AsyncStream<Generation> = {
+        try await container.perform { context in
+            try MLXLMCommon.generate(input: lmInput, parameters: params, context: context.withInlineReasoning)
+        }
+    }
 
     if isStream {
-        // Deferred: container.generate runs prefill; inside the consumer task it
+        // Deferred: generateText runs prefill; inside the consumer task it
         // happens AFTER the response headers are on the wire (same rationale as
         // the chat path — no silent-prefill idle timeout).
         return handleTextStreaming(
-            startGeneration: { try await container.generate(input: lmInput, parameters: params) },
+            startGeneration: generateText,
             modelId: modelId, stopSequences: stopSequences,
             promptTokenCount: promptTokenCount, slot: slot, stats: stats,
             genStart: genStart, emitPrefillProgress: emitPrefillProgress
@@ -3957,7 +3973,7 @@ func handleTextCompletion(
     } else {
         // Same as the chat path: stop generating if the client goes away.
         return try await cancellingOnClientDisconnect(channel) {
-            let stream = try await container.generate(input: lmInput, parameters: params)
+            let stream = try await generateText()
             return try await handleTextNonStreaming(
                 stream: stream, modelId: modelId, stopSequences: stopSequences,
                 promptTokenCount: promptTokenCount, slot: slot, stats: stats, genStart: genStart

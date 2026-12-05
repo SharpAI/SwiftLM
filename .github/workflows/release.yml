@@ -74,7 +74,7 @@ jobs:
           fi
           CHANGED="$(git diff --name-only "$LAST_TAG"..HEAD || true)"
           echo "Changed since $LAST_TAG:"; echo "$CHANGED" | head -40
-          if echo "$CHANGED" | grep -qE '\.(swift|c|cpp|h|hpp|m|mm|metal)$|^Package\.(swift|resolved)$|^\.github/workflows/release\.yml$|^mlx-swift(-lm)?$'; then
+          if echo "$CHANGED" | grep -qE '\.(swift|c|cpp|h|hpp|m|mm|metal)$|^Package\.(swift|resolved)$|^\.github/workflows/release\.yml$|^scripts/ci-mlx-metallib\.sh$|^mlx-swift(-lm)?$'; then
             echo "source=true" >> $GITHUB_OUTPUT
           else
             echo "No source changes since $LAST_TAG — build will run, publish will be skipped."
@@ -120,9 +120,9 @@ jobs:
 
       - name: Install MLX Metal library
         run: |
-          python3 -m venv /tmp/mlx_venv
-          /tmp/mlx_venv/bin/pip install --quiet mlx
-          MLX_LIB=$(find /tmp/mlx_venv -name "mlx.metallib" | head -n 1)
+          # The release ships this file, so it is pinned to the MLX release of the
+          # mlx-swift checkout the binary was just built from (see the script).
+          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
           cp "$MLX_LIB" .build/release/mlx.metallib
 
       - name: Verify binary

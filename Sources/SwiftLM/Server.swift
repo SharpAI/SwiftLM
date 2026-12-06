@@ -3194,10 +3194,16 @@ struct ThinkingStateTracker {
         return phase == .thinking ? (buffer, "") : ("", buffer)
     }
 
-    /// Earliest match of any tag, preferring the longest tag when several start at
-    /// the same offset (so `<thinking>` is not consumed as `<think>` + "ing>").
-    private static func firstRange(in s: String, of tags: [String]) -> Range<String.Index>? {
-        tags.compactMap { s.range(of: $0) }.min { a, b in
+    /// Earliest match of any tag in `searchRange` (whole string by default), preferring
+    /// the longest tag when several start at the same offset (so `<thinking>` is not
+    /// consumed as `<think>` + "ing>" and `<|channel>thought\n` beats `<|channel>thought`).
+    static func firstRange(
+        in s: String,
+        of tags: [String],
+        range searchRange: Range<String.Index>? = nil
+    ) -> Range<String.Index>? {
+        let bounds = searchRange ?? s.startIndex..<s.endIndex
+        return tags.compactMap { s.range(of: $0, range: bounds) }.min { a, b in
             a.lowerBound == b.lowerBound ? a.upperBound > b.upperBound : a.lowerBound < b.lowerBound
         }
     }
@@ -3860,8 +3866,10 @@ func handleChatNonStreaming(
 ///   at the end of the prompt, so `text` starts *inside* the block with no opening tag
 ///   of its own (issue #108). Everything up to the first closing tag is reasoning.
 func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (String?, String) {
-    let startTag = text.range(of: "<thinking>") ?? text.range(of: "<think>") ?? text.range(of: "<|channel>thought\n") ?? text.range(of: "<|channel>thought") ?? (text.hasPrefix("thought\n") ? text.range(of: "thought\n") : nil)
-    let endTag = text.range(of: "</thinking>") ?? text.range(of: "</think>") ?? text.range(of: "<channel|>")
+    // Prefix-only Gemma-style `thought\n` sits at `startIndex`, so when anchored it
+    // always precedes any `<...>` tag that might appear later in the reply.
+    let startTag = text.range(of: "thought\n", options: .anchored)
+        ?? ThinkingStateTracker.firstRange(in: text, of: ThinkingStateTracker.openTags)
 
     // Template pre-opened the block. Only a tag at the very start means the model
     // re-emitted its own opening tag; a tag further in is the model *talking about* one
@@ -3869,7 +3877,9 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
     // everything before it. This matches the streaming tracker, which stays in the
     // thinking phase until a closing tag.
     if alreadyOpen, startTag.map({ $0.lowerBound != text.startIndex }) ?? true {
-        guard let endRange = endTag else {
+        guard let endRange = ThinkingStateTracker.firstRange(
+            in: text, of: ThinkingStateTracker.closeTags)
+        else {
             // Still thinking when generation stopped — no response content yet.
             return (text.isEmpty ? nil : text, "")
         }
@@ -3878,16 +3888,24 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
         return (thinking.isEmpty ? nil : thinking, remaining)
     }
 
-    guard let startRange = startTag, let endRange = endTag else {
-        // If there's an unclosed thinking block (still thinking when stopped)
-        if let startRange = startTag {
-            let thinking = String(text[startRange.upperBound...])
-            return (thinking.isEmpty ? nil : thinking, "")
-        }
+    guard let startRange = startTag else {
         return (nil, text)
     }
+
+    let leading = text[text.startIndex..<startRange.lowerBound]
+    guard let endRange = ThinkingStateTracker.firstRange(
+        in: text,
+        of: ThinkingStateTracker.closeTags,
+        range: startRange.upperBound..<text.endIndex)
+    else {
+        // Unclosed thinking block (still thinking when stopped)
+        let thinking = String(text[startRange.upperBound...])
+        let remaining = String(leading).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (thinking.isEmpty ? nil : thinking, remaining)
+    }
     let thinking = String(text[startRange.upperBound..<endRange.lowerBound])
-    let remaining = String(text[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    let trailing = text[endRange.upperBound...]
+    let remaining = (String(leading) + String(trailing)).trimmingCharacters(in: .whitespacesAndNewlines)
     return (thinking.isEmpty ? nil : thinking, remaining)
 }
 

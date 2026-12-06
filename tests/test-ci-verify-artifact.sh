@@ -222,15 +222,10 @@ assert_eq "write checksums output prefix" "${manifest_line%%=*}" "checksums_sha2
 assert_eq "write checksums digest length" "${#manifest_sha}" "64"
 
 : > "$vout"
-run_case "$vout" --download-ok true --verify-checksums --on-missing fail "$d"
-assert_eq "verify checksums rc" "$LAST_RC" "0"
-assert_eq "verify checksums output" "$(cat "$vout")" "ready=true"
-assert_eq "verify checksums chmod +x" "$([ -x "$d/SwiftLM" ] && echo yes || echo no)" "yes"
-
-: > "$vout"
 run_case "$vout" --download-ok true --verify-checksums --expected-checksums-sha256 "$manifest_sha" --on-missing fail "$d"
 assert_eq "verify manifest sha rc" "$LAST_RC" "0"
 assert_eq "verify manifest sha output" "$(cat "$vout")" "ready=true"
+assert_eq "verify checksums chmod +x" "$([ -x "$d/SwiftLM" ] && echo yes || echo no)" "yes"
 assert_contains "verify checksums log" "$LAST_OUT" "Verified SHA-256 checksums against $d/SHA256SUMS"
 
 # 16. --write-checksums fails with rc 1 when required files are missing/empty without deleting dir
@@ -282,12 +277,13 @@ assert_eq "corrupted metallib cleaned" "$([ -e "$d" ] && echo exists || echo gon
 assert_contains "corrupted metallib reason" "$LAST_OUT" "checksum mismatch: $d/mlx.metallib"
 
 # 19. Missing or empty SHA256SUMS is rejected when --verify-checksums is set
+dummy_sha="0000000000000000000000000000000000000000000000000000000000000000"
 d="$TMP_ROOT/case19a/.build/release"
 out="$TMP_ROOT/case19a.out"
 mkdir -p "$d"
 printf 'binary-bytes' > "$d/SwiftLM"
 printf 'metallib-bytes' > "$d/mlx.metallib"
-run_case "$out" --download-ok true --verify-checksums --on-missing fail "$d"
+run_case "$out" --download-ok true --verify-checksums --expected-checksums-sha256 "$dummy_sha" --on-missing fail "$d"
 assert_eq "missing checksum file rc" "$LAST_RC" "1"
 assert_eq "missing checksum file output" "$(cat "$out")" "ready=false"
 assert_eq "missing checksum file cleaned" "$([ -e "$d" ] && echo exists || echo gone)" "gone"
@@ -299,7 +295,7 @@ mkdir -p "$d"
 printf 'binary-bytes' > "$d/SwiftLM"
 printf 'metallib-bytes' > "$d/mlx.metallib"
 : > "$d/SHA256SUMS"
-run_case "$out" --download-ok true --verify-checksums --on-missing fail "$d"
+run_case "$out" --download-ok true --verify-checksums --expected-checksums-sha256 "$dummy_sha" --on-missing fail "$d"
 assert_eq "empty checksum file rc" "$LAST_RC" "1"
 assert_eq "empty checksum file cleaned" "$([ -e "$d" ] && echo exists || echo gone)" "gone"
 
@@ -330,15 +326,25 @@ real_bin_sha="$(awk '$2 == "SwiftLM" {print $1}' "$ref_d/SHA256SUMS")"
 real_met_sha="$(awk '$2 == "mlx.metallib" {print $1}' "$ref_d/SHA256SUMS")"
 upper_bin_sha="$(printf '%s' "$real_bin_sha" | tr 'a-f' 'A-F')"
 
+test_sha256_file() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        sha256sum "$1" | awk '{print $1}'
+    fi
+}
+
 run_malformed_case() {
     local idx="$1" label="$2" want_err="$3" content="$4"
     local d="$TMP_ROOT/case21_$idx/.build/release"
     local out="$TMP_ROOT/case21_$idx.out"
+    local msha=""
     mkdir -p "$d"
     printf 'binary-bytes' > "$d/SwiftLM"
     printf 'metallib-bytes' > "$d/mlx.metallib"
     printf '%s' "$content" > "$d/SHA256SUMS"
-    run_case "$out" --download-ok true --verify-checksums --on-missing fail "$d"
+    msha="$(test_sha256_file "$d/SHA256SUMS")"
+    run_case "$out" --download-ok true --verify-checksums --expected-checksums-sha256 "$msha" --on-missing fail "$d"
     assert_eq "malformed SHA256SUMS ($label) rc" "$LAST_RC" "1"
     assert_eq "malformed SHA256SUMS ($label) output" "$(cat "$out")" "ready=false"
     assert_eq "malformed SHA256SUMS ($label) cleaned" "$([ -e "$d" ] && echo exists || echo gone)" "gone"
@@ -371,6 +377,9 @@ out="$TMP_ROOT/case22.out"
 mkdir -p "$d"
 printf 'binary-bytes' > "$d/SwiftLM"
 printf 'metallib-bytes' > "$d/mlx.metallib"
+run_case "$out" --verify-checksums "$d"
+assert_eq "verify-checksums without expected digest rc" "$LAST_RC" "2"
+assert_contains "verify-checksums without expected digest error" "$LAST_OUT" "--verify-checksums requires --expected-checksums-sha256"
 run_case "$out" --expected-checksums-sha256 "" "$d"
 assert_eq "empty expected-checksums-sha256 rc" "$LAST_RC" "2"
 run_case "$out" --expected-checksums-sha256 "not-a-sha256" "$d"

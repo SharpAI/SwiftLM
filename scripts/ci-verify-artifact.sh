@@ -14,7 +14,7 @@
 #   ci-verify-artifact.sh --write-checksums <dir>
 #   ci-verify-artifact.sh [--on-missing fail|retry|fallback] [--binary-only]
 #                         [--download-ok true|false]
-#                         [--verify-checksums] [--expected-checksums-sha256 <64-hex>]
+#                         [--verify-checksums --expected-checksums-sha256 <64-hex>]
 #                         <dir>
 #
 # <dir> must be a .build/release directory: in verify mode it is deleted when
@@ -146,7 +146,11 @@ else
             ;;
     esac
 
-    if [ "$HAS_EXPECTED_CHECKSUMS_SHA256" = "true" ]; then
+    if [ "$VERIFY_CHECKSUMS" = "true" ]; then
+        if [ "$HAS_EXPECTED_CHECKSUMS_SHA256" != "true" ]; then
+            echo "::error::--verify-checksums requires --expected-checksums-sha256 <64-hex>"
+            exit 2
+        fi
         if ! is_sha256_hex "$EXPECTED_CHECKSUMS_SHA256"; then
             echo "::error::invalid --expected-checksums-sha256 value: '$EXPECTED_CHECKSUMS_SHA256' (expected 64 lowercase hex characters)"
             exit 2
@@ -231,12 +235,10 @@ verify_checksums_file() {
         return 1
     fi
 
-    if [ "$HAS_EXPECTED_CHECKSUMS_SHA256" = "true" ]; then
-        manifest_actual="$(sha256_file "$SUM_FILE")"
-        if [ "$manifest_actual" != "$EXPECTED_CHECKSUMS_SHA256" ]; then
-            CHECKSUM_ERR="checksum manifest mismatch: $SUM_FILE (expected $EXPECTED_CHECKSUMS_SHA256, got $manifest_actual)"
-            return 1
-        fi
+    manifest_actual="$(sha256_file "$SUM_FILE")"
+    if [ "$manifest_actual" != "$EXPECTED_CHECKSUMS_SHA256" ]; then
+        CHECKSUM_ERR="checksum manifest mismatch: $SUM_FILE (expected $EXPECTED_CHECKSUMS_SHA256, got $manifest_actual)"
+        return 1
     fi
 
     while IFS= read -r line || [ -n "$line" ]; do

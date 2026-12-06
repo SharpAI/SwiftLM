@@ -3399,17 +3399,61 @@ func handleChatStreaming(
         // ── JSON mode streaming: buffer early tokens to strip hallucinated prefixes ──
         var jsonBuffering = jsonMode
         var jsonBuffer = ""
-        // Hands the buffered text to the client, once: at the flush threshold, or at the
-        // end of a stream that never reached it. The thresholds count chunks, and a reply
-        // that starts with `{` is held by the generator as a possible bare tool call until
-        // generation ends, so it usually arrives as one chunk; without the end-of-stream
-        // flush a JSON-mode stream carried no content at all (#233).
-        func flushJSONBuffer() {
+        func emitStopAndFinish(reasoningText: String, contentText: String) {
+            if !reasoningText.isEmpty || !contentText.isEmpty {
+                cont.yield(sseChunk(modelId: modelId,
+                                    reasoningContent: reasoningText.isEmpty ? nil : reasoningText,
+                                    content: contentText.isEmpty ? nil : contentText,
+                                    finishReason: nil))
+            }
+            // Drain anything still held for a partial tag that never completed.
+            if enableThinking {
+                let (r, c) = tracker.flush()
+                if !r.isEmpty || !c.isEmpty {
+                    cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
+                                        content: c.isEmpty ? nil : c, finishReason: nil))
+                }
+            }
+            cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil, finishReason: "stop"))
+            // Stopping here means `.info` never arrives, so usage is the chunk
+            // count: a slight undercount if the decoder buffered any tokens.
+            let genDur = Date().timeIntervalSince(genStart)
+            let genTokPerSec = genDur > 0 ? Double(completionTokenCount) / genDur : 0
+            if includeUsage {
+                cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, tokPerSec: genTokPerSec, durationMs: genDur * 1000))
+            }
+            cont.yield("data: [DONE]\r\n\r\n")
+            cont.finish()
+            stopped = true
+        }
+        // Hands the buffered text to the client, once: at the flush threshold, on an early
+        // stop hit, or at the end of a stream that never reached the threshold. The
+        // thresholds count chunks, and a reply that starts with `{` is held by the
+        // generator as a possible bare tool call until generation ends, so it usually
+        // arrives as one chunk; without the end-of-stream flush a JSON-mode stream carried
+        // no content at all (#233).
+        //
+        // When flushing mid-stream (`holdStopTail == true`), any ambiguous stop-sequence
+        // prefix at the tail is held back in `heldStopTail`, and `fullText` is synced to
+        // `cleaned` so post-flush stop checks and `emittedTextCount` stay aligned even when
+        // a hallucinated prefix object or leading whitespace was stripped.
+        func flushJSONBuffer(holdStopTail: Bool = false) {
             guard jsonBuffering else { return }
             jsonBuffering = false
             let cleaned = jsonModeFlushText(jsonBuffer)
             jsonBuffer = ""
-            let (rText, cText) = enableThinking ? tracker.process(cleaned) : ("", cleaned)
+            fullText = cleaned
+            let surviving: String
+            if holdStopTail {
+                let holdLength = pendingStopPrefixLength(cleaned, stopSequences: stopSequences)
+                surviving = String(cleaned.dropLast(holdLength))
+                heldStopTail = String(cleaned.suffix(holdLength))
+            } else {
+                surviving = cleaned
+                heldStopTail = ""
+            }
+            emittedTextCount = surviving.count
+            let (rText, cText) = enableThinking ? tracker.process(surviving) : ("", surviving)
             if !rText.isEmpty || !cText.isEmpty {
                 cont.yield(sseChunk(
                     modelId: modelId,
@@ -3418,14 +3462,9 @@ func handleChatStreaming(
                     finishReason: nil
                 ))
             }
-            // Everything accumulated so far has now gone to the client, so
-            // the stop path must not re-emit it. Counting raw characters
-            // consumed (not the cleaned derivative that went on the wire)
-            // keeps this consistent with how the normal path counts.
-            emittedTextCount = fullText.count
         }
 
-        for await generation in stream {
+        generationLoop: for await generation in stream {
             if stopped { break }
             switch generation {
             case .chunk(let text, _):
@@ -3458,12 +3497,21 @@ func handleChatStreaming(
                 // ── JSON mode buffering: accumulate early tokens, strip prefix, then flush ──
                 if jsonBuffering {
                     jsonBuffer += text
+                    let stopHit = checkStopSequences(
+                        jsonBuffer, stopSequences: stopSequences, lookback: stopWindow + unscannedStopChars)
+                    unscannedStopChars = 0
+                    if let (trimmedBuffer, _) = stopHit {
+                        jsonBuffer = trimmedBuffer
+                        flushJSONBuffer(holdStopTail: false)
+                        emitStopAndFinish(reasoningText: "", contentText: "")
+                        break generationLoop
+                    }
                     let trimmed = jsonBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                     let enoughTokens = completionTokenCount >= 3
                     let hitMax = completionTokenCount >= 32
                     let hasDoubleBrace = enoughTokens && trimmed.hasPrefix("{") && trimmed.dropFirst().contains("{")
                     if hitMax || hasDoubleBrace {
-                        flushJSONBuffer()
+                        flushJSONBuffer(holdStopTail: true)
                     }
                     continue  // skip normal emit while buffering or just flushed
                 }
@@ -3503,31 +3551,8 @@ func handleChatStreaming(
                     : ("", survivingText)
 
                 if stopHit != nil {
-                    if !reasoningText.isEmpty || !contentText.isEmpty {
-                        cont.yield(sseChunk(modelId: modelId,
-                                            reasoningContent: reasoningText.isEmpty ? nil : reasoningText,
-                                            content: contentText.isEmpty ? nil : contentText,
-                                            finishReason: nil))
-                    }
-                    // Drain anything still held for a partial tag that never completed.
-                    if enableThinking {
-                        let (r, c) = tracker.flush()
-                        if !r.isEmpty || !c.isEmpty {
-                            cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
-                                                content: c.isEmpty ? nil : c, finishReason: nil))
-                        }
-                    }
-                    cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil, finishReason: "stop"))
-                    // Stopping here means `.info` never arrives, so usage is the chunk
-                    // count: a slight undercount if the decoder buffered any tokens.
-                    let genDur = Date().timeIntervalSince(genStart)
-                    let genTokPerSec = genDur > 0 ? Double(completionTokenCount) / genDur : 0
-                    if includeUsage {
-                        cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, tokPerSec: genTokPerSec, durationMs: genDur * 1000))
-                    }
-                    cont.yield("data: [DONE]\r\n\r\n")
-                    cont.finish()
-                    stopped = true
+                    emitStopAndFinish(reasoningText: reasoningText, contentText: contentText)
+                    break generationLoop
                 } else {
                     // Emit the chunk — reasoning_content and/or content as appropriate
                     let hasReasoning = !reasoningText.isEmpty

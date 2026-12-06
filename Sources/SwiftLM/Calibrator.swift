@@ -242,7 +242,7 @@ enum Calibrator {
                 for try await result in try MLXLMCommon.generate(
                     input: lmInput,
                     parameters: generateParams,
-                    context: context
+                    context: context.withInlineReasoning
                 ) {
                     switch result {
                     case .chunk(_, tokenId: _):

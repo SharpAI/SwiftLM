@@ -20,7 +20,9 @@ concurrency:
 jobs:
   build_and_unit_test:
     runs-on: macos-15
-    timeout-minutes: 40
+    # A cold build of the release products and the test targets takes about 35 minutes,
+    # so this leaves room for the tests and the artifact upload on a cache miss.
+    timeout-minutes: 75
     outputs:
       artifact-checksums-sha256: ${{ steps.artifact_checksums.outputs.checksums_sha256 }}
     steps:
@@ -34,8 +36,9 @@ jobs:
       - name: Install Metal Toolchain
         run: xcodebuild -downloadComponent MetalToolchain || true
 
-      - name: Cache Swift packages
-        uses: actions/cache@v4
+      - name: Restore Swift packages cache
+        id: spm-cache
+        uses: actions/cache/restore@v4
         with:
           path: .build
           key: ${{ runner.os }}-spm-SwiftLM-v3-${{ hashFiles('Package.resolved') }}
@@ -66,15 +69,27 @@ jobs:
           chmod +x scripts/ci-verify-artifact.sh tests/test-ci-verify-artifact.sh
           tests/test-ci-verify-artifact.sh
 
+      - name: CI MLX metallib script tests
+        run: bash tests/test-ci-mlx-metallib.sh
+
       - name: Build Test Harness
         run: swift build --build-tests
 
+      # Saved here rather than in a post-job step: a job that fails or runs out of time
+      # after this point still leaves a cache, so the next run does not start cold again.
+      - name: Save Swift packages cache
+        if: steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+
       - name: Install MLX Metal library
         run: |
-          python3 -m venv /tmp/mlx_venv
-          /tmp/mlx_venv/bin/pip install --quiet mlx
-          cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib .build/release/
-          find .build -type d -name "MacOS" -exec cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib {}/ \;
+          # Pinned to the MLX release of the mlx-swift checkout (see the script).
+          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
+          cp "$MLX_LIB" .build/release/
+          find .build -type d -name "MacOS" -exec cp "$MLX_LIB" {}/ \;
 
       - name: SwiftBuddy Tests (MemPalace & Lifecycle)
         run: swift test --skip-build --filter SwiftBuddyTests --disable-swift-testing
@@ -683,9 +698,10 @@ jobs:
 
       - name: Install MLX Metal library
         run: |
-          python3 -m venv /tmp/mlx_venv
-          /tmp/mlx_venv/bin/pip install --quiet mlx huggingface_hub hf
-          cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib .build/release/
+          # Pinned to the MLX release of the mlx-swift checkout (see the script).
+          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
+          cp "$MLX_LIB" .build/release/
+          /tmp/mlx_venv/bin/pip install --quiet huggingface_hub hf
 
       - name: Cache MLX models (2B main + 0.8B draft)
         uses: actions/cache@v4

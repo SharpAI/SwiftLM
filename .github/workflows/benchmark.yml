@@ -45,9 +45,10 @@ jobs:
 
       - name: Install MLX Metal library & Profiling Dependencies
         run: |
-          python3 -m venv /tmp/mlx_venv
-          /tmp/mlx_venv/bin/pip install --quiet mlx psutil requests
-          cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib .build/release/
+          # Pinned to the MLX release of the mlx-swift checkout (see the script).
+          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
+          cp "$MLX_LIB" .build/release/
+          /tmp/mlx_venv/bin/pip install --quiet psutil requests
 
       - name: Cache MLX models
         uses: actions/cache@v4

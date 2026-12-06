@@ -48,6 +48,10 @@ public enum ModelArchitectureProbe {
         "glm_ocr",
     ]
 
+    /// Model types mlx-swift-lm implements only as language models, although their checkpoints carry a
+    /// `vision_config`. Sending one to `VLMModelFactory` fails with an unsupported model type.
+    public static let textOnlyModelTypes: Set<String> = ["qwen4_exp"]
+
     private static let knownVisionProcessors: Set<String> = [
         "PaliGemmaProcessor",
         "Qwen2VLProcessor",
@@ -87,11 +91,13 @@ public enum ModelArchitectureProbe {
         let hasImageProcessorType =
             (preprocessor?["image_processor_type"] as? String).map { !$0.isEmpty } ?? false
 
+        let isTextOnly = modelType.map { textOnlyModelTypes.contains($0) } ?? false
         let supportsVision =
-            (normalizedModelType.map { knownVisionModelTypes.contains($0) } ?? false)
-            || (processorClass.map { knownVisionProcessors.contains($0) } ?? false)
-            || hasVisionConfig
-            || hasImageProcessorType
+            !isTextOnly
+            && ((normalizedModelType.map { knownVisionModelTypes.contains($0) } ?? false)
+                || (processorClass.map { knownVisionProcessors.contains($0) } ?? false)
+                || hasVisionConfig
+                || hasImageProcessorType)
 
         return ModelArchitectureInfo(
             modelType: modelType,

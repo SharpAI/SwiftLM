@@ -768,7 +768,7 @@ extension InferenceEngine {
                                 input: lmInput,
                                 cache: cache,
                                 parameters: params,
-                                context: ctx,
+                                context: ctx.withInlineReasoning,
                                 numMTPTokens: config.numMTPTokens
                             )
                         } else {
@@ -776,7 +776,7 @@ extension InferenceEngine {
                                 input: lmInput,
                                 cache: cache,
                                 parameters: params,
-                                context: ctx
+                                context: ctx.withInlineReasoning
                             )
                         }
                     }

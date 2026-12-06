@@ -20,7 +20,9 @@ concurrency:
 jobs:
   build_and_unit_test:
     runs-on: macos-15
-    timeout-minutes: 40
+    # A cold build of the release products and the test targets takes about 35 minutes,
+    # so this leaves room for the tests and the artifact upload on a cache miss.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,8 +34,9 @@ jobs:
       - name: Install Metal Toolchain
         run: xcodebuild -downloadComponent MetalToolchain || true
 
-      - name: Cache Swift packages
-        uses: actions/cache@v4
+      - name: Restore Swift packages cache
+        id: spm-cache
+        uses: actions/cache/restore@v4
         with:
           path: .build
           key: ${{ runner.os }}-spm-SwiftLM-v3-${{ hashFiles('Package.resolved') }}
@@ -69,6 +72,15 @@ jobs:
 
       - name: Build Test Harness
         run: swift build --build-tests
+
+      # Saved here rather than in a post-job step: a job that fails or runs out of time
+      # after this point still leaves a cache, so the next run does not start cold again.
+      - name: Save Swift packages cache
+        if: steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build
+          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
 
       - name: Install MLX Metal library
         run: |

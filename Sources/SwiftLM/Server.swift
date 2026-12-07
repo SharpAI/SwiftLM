@@ -3266,14 +3266,28 @@ func startSSEKeepalive(
 /// complete object precedes a second one; then the first is a hallucinated prefix and
 /// only the text from the second `{` on goes out. The earlier rule cut at the second `{`
 /// wherever it was, which turned `{"user": {"name": "Bob"}}` into `{"name": "Bob"}}`
-/// (#233). Braces are counted without regard to strings: this guards against a stray
-/// leading object, it is not a JSON parser.
+/// (#233). Braces inside JSON string literals are ignored so an unbalanced brace in a
+/// string value cannot trigger a false split.
 func jsonModeFlushText(_ buffered: String) -> String {
     let trimmed = buffered.trimmingCharacters(in: .whitespacesAndNewlines)
     guard trimmed.hasPrefix("{") else { return trimmed }
     var depth = 0
+    var inString = false
+    var escaped = false
     for i in trimmed.indices {
-        switch trimmed[i] {
+        let ch = trimmed[i]
+        if inString {
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                inString = false
+            }
+            continue
+        }
+        switch ch {
+        case "\"": inString = true
         case "{": depth += 1
         case "}": depth -= 1
         default: continue
@@ -3287,6 +3301,95 @@ func jsonModeFlushText(_ buffered: String) -> String {
         }
     }
     return trimmed
+}
+
+/// Cleans a complete non-streaming JSON-mode reply: strips a single outer markdown code
+/// fence (and any stray trailing closing fence) without mutating triple backticks inside
+/// JSON string values, then drops a hallucinated leading object only when a second complete
+/// object accounts for the rest of the reply.
+func cleanJSONModeResponse(_ text: String) -> String {
+    var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.hasPrefix("```") {
+        let afterTicks = s.dropFirst(3)
+        var strippedOuterFence = false
+        if let newline = afterTicks.firstIndex(where: \.isNewline) {
+            let info = afterTicks[..<newline].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !info.contains(where: { $0 == "{" || $0 == "[" || $0 == "\"" || $0 == ":" }) {
+                s = String(afterTicks[afterTicks.index(after: newline)...])
+                strippedOuterFence = true
+            }
+        }
+        if !strippedOuterFence {
+            if afterTicks.lowercased().hasPrefix("json") {
+                let afterLang = afterTicks.dropFirst(4).drop(while: { $0 == " " || $0 == "\t" })
+                if afterLang.first == "{" || afterLang.first == "[" {
+                    s = String(afterLang)
+                    strippedOuterFence = true
+                }
+            } else if afterTicks.first == "{" || afterTicks.first == "[" {
+                s = String(afterTicks)
+                strippedOuterFence = true
+            }
+        }
+        if strippedOuterFence {
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+    // Strip a trailing closing fence even when no opening fence was seen (the template or
+    // prompt may have consumed it). A JSON value ends in `}` / `]` / etc., so a trailing
+    // run of backticks is never part of a JSON string value.
+    if s.hasSuffix("```") {
+        s = String(s.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return dropLeadingHallucinatedObject(s)
+}
+
+/// The index just after the `}` that closes the JSON object starting at `start`, ignoring
+/// braces inside string literals. Returns `nil` when the object never closes.
+func jsonObjectEnd(in text: String, from start: String.Index) -> String.Index? {
+    var depth = 0
+    var inString = false
+    var escaped = false
+    var i = start
+    while i < text.endIndex {
+        let ch = text[i]
+        if inString {
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                inString = false
+            }
+        } else {
+            switch ch {
+            case "\"": inString = true
+            case "{": depth += 1
+            case "}":
+                depth -= 1
+                if depth == 0 { return text.index(after: i) }
+            default: break
+            }
+        }
+        i = text.index(after: i)
+    }
+    return nil
+}
+
+/// Drops a hallucinated complete object that precedes the real one in a complete reply.
+/// Unlike the streaming opening buffer (`jsonModeFlushText`), the whole reply is known here,
+/// so the cut happens only when the text from the second object on is itself one complete
+/// object with only whitespace after it. A valid object followed by prose containing braces
+/// (`{"a":1}\nNote: use {x}`) is therefore preserved.
+func dropLeadingHallucinatedObject(_ text: String) -> String {
+    let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard s.hasPrefix("{"), let firstEnd = jsonObjectEnd(in: s, from: s.startIndex) else { return s }
+    let rest = s[firstEnd...].drop(while: \.isWhitespace)
+    guard rest.first == "{",
+          let secondEnd = jsonObjectEnd(in: s, from: rest.startIndex),
+          s[secondEnd...].allSatisfy(\.isWhitespace)
+    else { return s }
+    return String(s[rest.startIndex..<secondEnd])
 }
 
 func handleChatStreaming(
@@ -3835,15 +3938,9 @@ func handleChatNonStreaming(
         responseContent = remaining
     }
 
-    // ── JSON mode validation ──
+    // ── JSON mode cleanup ──
     if jsonMode {
-        let stripped = responseContent
-            .replacingOccurrences(of: "```json\n", with: "")
-            .replacingOccurrences(of: "```json", with: "")
-            .replacingOccurrences(of: "```\n", with: "")
-            .replacingOccurrences(of: "```", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        responseContent = stripped
+        responseContent = cleanJSONModeResponse(responseContent)
     }
 
     let totalTokens = promptTokenCount + completionTokenCount

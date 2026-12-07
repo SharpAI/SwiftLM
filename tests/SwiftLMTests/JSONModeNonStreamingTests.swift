@@ -1,0 +1,160 @@
+import Foundation
+import HTTPTypes
+import Hummingbird
+import MLXLMCommon
+import NIOCore
+import XCTest
+@testable import SwiftLM
+
+// MARK: - JSON mode on the non-streaming chat path and string-aware brace tracking
+//
+// `handleChatNonStreaming(jsonMode: true)` previously ran global `.replacingOccurrences`
+// for ```json / ``` across the entire response, corrupting markdown code fences inside
+// JSON string values, leaving uppercase/CRLF outer fences invalid, and omitting the
+// hallucinated-prefix cleanup used on the streaming path. Meanwhile `jsonModeFlushText`
+// counted `{` / `}` without skipping JSON string literals, splitting valid objects that
+// contain an unbalanced `}` inside a string before a nested object.
+final class JSONModeNonStreamingTests: XCTestCase {
+
+    private final class BodySink: @unchecked Sendable {
+        var data = Data()
+    }
+
+    private struct CollectingWriter: ResponseBodyWriter {
+        let sink: BodySink
+        mutating func write(_ buffer: ByteBuffer) async throws {
+            sink.data.append(contentsOf: buffer.readableBytesView)
+        }
+        consuming func finish(_ trailingHeaders: HTTPFields?) async throws {}
+    }
+
+    private func info(stopReason: GenerateStopReason = .stop, tokens: Int = 4) -> Generation {
+        .info(GenerateCompletionInfo(
+            promptTokenCount: 3, generationTokenCount: tokens,
+            promptTime: 0, generationTime: 0, stopReason: stopReason))
+    }
+
+    private func respond(
+        text: String,
+        jsonMode: Bool = true,
+        enableThinking: Bool = false
+    ) async throws -> (content: String, reasoning: String?) {
+        let (stream, continuation) = AsyncStream<Generation>.makeStream()
+        continuation.yield(.chunk(text, tokenId: 1))
+        continuation.yield(info())
+        continuation.finish()
+
+        let semaphore = AsyncSemaphore(limit: 1)
+        await semaphore.wait()
+        let slot = GenerationSlot(semaphore: semaphore)
+        let response = try await handleChatNonStreaming(
+            stream: stream,
+            modelId: "test-model",
+            stopSequences: [],
+            promptTokenCount: 3,
+            enableThinking: enableThinking,
+            jsonMode: jsonMode,
+            tokenEcho: false,
+            slot: slot,
+            stats: ServerStats(),
+            genStart: Date(),
+            prefillStart: Date()
+        )
+
+        let sink = BodySink()
+        try await response.body.write(CollectingWriter(sink: sink))
+        let top = try XCTUnwrap(JSONSerialization.jsonObject(with: sink.data) as? [String: Any])
+        let choices = try XCTUnwrap(top["choices"] as? [[String: Any]])
+        let message = try XCTUnwrap(choices.first?["message"] as? [String: Any])
+        let content = try XCTUnwrap(message["content"] as? String)
+        let reasoning = message["reasoning_content"] as? String
+        return (content, reasoning)
+    }
+
+    /// Valid JSON containing markdown fences inside string values must never be mutated.
+    func testRawJSONWithEmbeddedMarkdownCodeFenceIsPreserved() async throws {
+        let swiftFence = #"{"language":"swift","snippet":"```swift\nlet x = 1\n```"}"#
+        let swiftResult = try await respond(text: swiftFence)
+        XCTAssertEqual(swiftResult.content, swiftFence)
+        let swiftObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(swiftResult.content.utf8)) as? [String: String])
+        XCTAssertEqual(swiftObj["snippet"], "```swift\nlet x = 1\n```")
+
+        let nestedJSONFence = #"{"example":"```json\n{\"a\":1}\n```"}"#
+        let nestedResult = try await respond(text: nestedJSONFence)
+        XCTAssertEqual(nestedResult.content, nestedJSONFence)
+        let nestedObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(nestedResult.content.utf8)) as? [String: String])
+        XCTAssertEqual(nestedObj["example"], "```json\n{\"a\":1}\n```")
+    }
+
+    /// Only the outer markdown fence may be removed; triple backticks inside JSON strings survive.
+    func testOuterMarkdownFenceStrippedWhilePreservingInnerBackticks() async throws {
+        let innerJSON = #"{"snippet":"```py\nprint(1)\n```"}"#
+        let wrapped = "```json\n\(innerJSON)\n```"
+        let result = try await respond(text: wrapped)
+        XCTAssertEqual(result.content, innerJSON)
+        let obj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(result.content.utf8)) as? [String: String])
+        XCTAssertEqual(obj["snippet"], "```py\nprint(1)\n```")
+    }
+
+    /// Outer fence variants (uppercase JSON, CRLF, padded info line, bare fence, inline fence).
+    func testOuterFenceVariantsUppercaseCRLFAndInline() async throws {
+        let inputs = [
+            "```JSON\r\n{\"ok\":true}\r\n```",
+            "```json   \n{\"ok\":true}\n```",
+            "```\n{\"ok\":true}\n```",
+            "```json{\"ok\":true}```",
+            "```{\"ok\":true}```",
+            "```json\n{\"ok\":true}```",
+        ]
+        for input in inputs {
+            let result = try await respond(text: input)
+            XCTAssertEqual(result.content, "{\"ok\":true}", "input: \(input.debugDescription)")
+        }
+    }
+
+    /// Parity with streaming JSON mode (#233): drop a hallucinated leading object before the reply.
+    func testHallucinatedLeadingObjectIsDroppedInNonStreamingJSONMode() async throws {
+        let raw = try await respond(text: "{\"thought\":\"ok\"}\n{\"answer\":42}")
+        XCTAssertEqual(raw.content, "{\"answer\":42}")
+
+        let fenced = try await respond(text: "```json\n{\"thought\":\"ok\"}\n{\"answer\":42}\n```")
+        XCTAssertEqual(fenced.content, "{\"answer\":42}")
+    }
+
+    /// Unbalanced braces inside JSON string values must not cause `jsonModeFlushText` or
+    /// non-streaming JSON cleanup to slice a valid object in half.
+    func testBracesInsideJSONStringsDoNotTriggerFalseSplitInFlushAndNonStreaming() async throws {
+        let withBrace = #"{"brace":"}","nested":{"x":1}}"#
+        XCTAssertEqual(jsonModeFlushText(withBrace), withBrace)
+        let nonStreamBrace = try await respond(text: withBrace)
+        XCTAssertEqual(nonStreamBrace.content, withBrace)
+
+        let withEscaped = #"{"escaped":"\\\"}","nested":{"x":1}}"#
+        XCTAssertEqual(jsonModeFlushText(withEscaped), withEscaped)
+        let nonStreamEscaped = try await respond(text: withEscaped)
+        XCTAssertEqual(nonStreamEscaped.content, withEscaped)
+    }
+
+    /// With thinking enabled, reasoning is extracted first and outer JSON fences are stripped
+    /// without corrupting embedded backticks.
+    func testThinkingExtractedBeforeJSONModeFenceStripping() async throws {
+        let innerJSON = #"{"code":"```sh\necho hi\n```"}"#
+        let raw = "<think>plan</think>\n```json\n\(innerJSON)\n```"
+        let result = try await respond(text: raw, jsonMode: true, enableThinking: true)
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, innerJSON)
+        let obj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(result.content.utf8)) as? [String: String])
+        XCTAssertEqual(obj["code"], "```sh\necho hi\n```")
+    }
+
+    /// Outside JSON mode, markdown fences in assistant replies stay verbatim.
+    func testNonJSONModeLeavesMarkdownFencesUntouched() async throws {
+        let fenced = "```json\n{\"ok\":true}\n```"
+        let result = try await respond(text: fenced, jsonMode: false)
+        XCTAssertEqual(result.content, fenced)
+    }
+}

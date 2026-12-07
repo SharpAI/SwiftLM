@@ -3266,14 +3266,28 @@ func startSSEKeepalive(
 /// complete object precedes a second one; then the first is a hallucinated prefix and
 /// only the text from the second `{` on goes out. The earlier rule cut at the second `{`
 /// wherever it was, which turned `{"user": {"name": "Bob"}}` into `{"name": "Bob"}}`
-/// (#233). Braces are counted without regard to strings: this guards against a stray
-/// leading object, it is not a JSON parser.
+/// (#233). Braces inside JSON string literals are ignored so an unbalanced brace in a
+/// string value cannot trigger a false split.
 func jsonModeFlushText(_ buffered: String) -> String {
     let trimmed = buffered.trimmingCharacters(in: .whitespacesAndNewlines)
     guard trimmed.hasPrefix("{") else { return trimmed }
     var depth = 0
+    var inString = false
+    var escaped = false
     for i in trimmed.indices {
-        switch trimmed[i] {
+        let ch = trimmed[i]
+        if inString {
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                inString = false
+            }
+            continue
+        }
+        switch ch {
+        case "\"": inString = true
         case "{": depth += 1
         case "}": depth -= 1
         default: continue
@@ -3287,6 +3301,43 @@ func jsonModeFlushText(_ buffered: String) -> String {
         }
     }
     return trimmed
+}
+
+/// Cleans a complete non-streaming JSON-mode reply: strips a single outer markdown code
+/// fence without mutating triple backticks inside JSON string values, then drops any
+/// hallucinated leading object via `jsonModeFlushText`.
+func cleanJSONModeResponse(_ text: String) -> String {
+    var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.hasPrefix("```") {
+        let afterTicks = s.dropFirst(3)
+        var strippedOuterFence = false
+        if let newline = afterTicks.firstIndex(where: \.isNewline) {
+            let info = afterTicks[..<newline].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !info.contains(where: { $0 == "{" || $0 == "[" || $0 == "\"" || $0 == ":" }) {
+                s = String(afterTicks[afterTicks.index(after: newline)...])
+                strippedOuterFence = true
+            }
+        }
+        if !strippedOuterFence {
+            if afterTicks.lowercased().hasPrefix("json") {
+                let afterLang = afterTicks.dropFirst(4).drop(while: { $0 == " " || $0 == "\t" })
+                if afterLang.first == "{" || afterLang.first == "[" {
+                    s = String(afterLang)
+                    strippedOuterFence = true
+                }
+            } else if afterTicks.first == "{" || afterTicks.first == "[" {
+                s = String(afterTicks)
+                strippedOuterFence = true
+            }
+        }
+        if strippedOuterFence {
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasSuffix("```") {
+                s = String(s.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+    }
+    return jsonModeFlushText(s)
 }
 
 func handleChatStreaming(
@@ -3835,15 +3886,9 @@ func handleChatNonStreaming(
         responseContent = remaining
     }
 
-    // ── JSON mode validation ──
+    // ── JSON mode cleanup ──
     if jsonMode {
-        let stripped = responseContent
-            .replacingOccurrences(of: "```json\n", with: "")
-            .replacingOccurrences(of: "```json", with: "")
-            .replacingOccurrences(of: "```\n", with: "")
-            .replacingOccurrences(of: "```", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        responseContent = stripped
+        responseContent = cleanJSONModeResponse(responseContent)
     }
 
     let totalTokens = promptTokenCount + completionTokenCount

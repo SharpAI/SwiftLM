@@ -66,9 +66,22 @@ final class JSONModeStreamTests: XCTestCase {
         pieces.enumerated().map { .chunk($1, tokenId: $0 + 1) }
     }
 
-    /// Streams `events` through the chat handler and returns the content deltas it put
-    /// on the wire, in order.
-    private func contentDeltas(for events: [Generation], jsonMode: Bool = true) async throws -> [String] {
+    private struct StreamResult {
+        var contentDeltas: [String] = []
+        var reasoningDeltas: [String] = []
+        var finishReasons: [String] = []
+        var sawUsage = false
+    }
+
+    /// Streams `events` through the chat handler and parses content, reasoning, finish reasons,
+    /// and usage presence.
+    private func runStream(
+        for events: [Generation],
+        jsonMode: Bool = true,
+        stopSequences: [String] = [],
+        enableThinking: Bool = false,
+        includeUsage: Bool = false
+    ) async throws -> StreamResult {
         let (stream, continuation) = AsyncStream<Generation>.makeStream()
         for event in events { continuation.yield(event) }
         continuation.finish()
@@ -77,27 +90,46 @@ final class JSONModeStreamTests: XCTestCase {
         await semaphore.wait()
         let slot = GenerationSlot(semaphore: semaphore)
         let response = handleChatStreaming(
-            startGeneration: { (stream, nil) }, modelId: "test-model", stopSequences: [],
-            includeUsage: false, promptTokenCount: 3, jsonMode: jsonMode, tokenEcho: false,
+            startGeneration: { (stream, nil) }, modelId: "test-model", stopSequences: stopSequences,
+            includeUsage: includeUsage, promptTokenCount: 3, enableThinking: enableThinking,
+            jsonMode: jsonMode, tokenEcho: false,
             slot: slot, stats: ServerStats(), genStart: Date(), prefillStart: Date(),
             emitPrefillProgress: false)
 
         let sink = BodySink()
         try await response.body.write(CollectingWriter(sink: sink))
         let body = String(decoding: sink.data, as: UTF8.self)
-        var deltas: [String] = []
+        var result = StreamResult()
         for raw in body.components(separatedBy: "\n") {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard line.hasPrefix("data: {") else { continue }
             let event = try XCTUnwrap(
                 JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any])
+            if event["usage"] != nil {
+                result.sawUsage = true
+            }
             let choices = try XCTUnwrap(event["choices"] as? [[String: Any]])
-            if let delta = choices.first?["delta"] as? [String: Any],
-               let text = delta["content"] as? String {
-                deltas.append(text)
+            if let first = choices.first {
+                if let delta = first["delta"] as? [String: Any] {
+                    if let text = delta["content"] as? String {
+                        result.contentDeltas.append(text)
+                    }
+                    if let reasoning = delta["reasoning_content"] as? String {
+                        result.reasoningDeltas.append(reasoning)
+                    }
+                }
+                if let reason = first["finish_reason"] as? String {
+                    result.finishReasons.append(reason)
+                }
             }
         }
-        return deltas
+        return result
+    }
+
+    /// Streams `events` through the chat handler and returns the content deltas it put
+    /// on the wire, in order.
+    private func contentDeltas(for events: [Generation], jsonMode: Bool = true) async throws -> [String] {
+        try await runStream(for: events, jsonMode: jsonMode).contentDeltas
     }
 
     /// The bug itself: a reply shorter than the flush threshold, delivered as one chunk,
@@ -135,5 +167,110 @@ final class JSONModeStreamTests: XCTestCase {
             for: [.chunk("{\"ok\": true}", tokenId: 1), info(stopReason: .stop, tokens: 5)],
             jsonMode: false)
         XCTAssertEqual(deltas, ["{\"ok\": true}"])
+    }
+
+    // MARK: Stop sequences while buffering JSON mode
+
+    /// A stop sequence arriving inside a short JSON-mode reply (before the 32-chunk flush
+    /// threshold) must trim the response, report `finish_reason: "stop"` (even if the
+    /// producer later hit `.length`), include usage when requested, and stop consuming.
+    func testStopSequenceInsideShortJSONBufferIsTrimmedAndStopsEarly() async throws {
+        let result = try await runStream(
+            for: [
+                .chunk("{\"ok\": true}", tokenId: 1),
+                .chunk("<|im_end|>trailing", tokenId: 2),
+                .chunk("should-not-emit", tokenId: 3),
+                info(stopReason: .length, tokens: 3),
+            ],
+            stopSequences: ["<|im_end|>"],
+            includeUsage: true)
+        XCTAssertEqual(result.contentDeltas.joined(), "{\"ok\": true}")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+        XCTAssertTrue(result.sawUsage)
+    }
+
+    /// A stop sequence split across multiple chunks while still inside the JSON buffer
+    /// must not leak its prefix or trailing text.
+    func testStopSequenceSplitAcrossChunksInsideJSONBufferIsTrimmed() async throws {
+        let result = try await runStream(
+            for: chunks(["{\"a\": ", "1}\nUs", "er: next"]) + [info(stopReason: .stop, tokens: 3)],
+            stopSequences: ["\nUser:"])
+        XCTAssertEqual(result.contentDeltas.joined(), "{\"a\": 1}")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
+
+    /// When a hallucinated prefix object precedes the real JSON and a stop sequence arrives
+    /// inside the same buffered prefix, both the hallucinated object and the stop tail are removed.
+    func testHallucinatedPrefixBeforeStopInsideJSONBufferIsStillDropped() async throws {
+        let result = try await runStream(
+            for: [.chunk("{\"thought\": 1}{\"ok\": true}STOPjunk", tokenId: 1), info(stopReason: .stop, tokens: 1)],
+            stopSequences: ["STOP"])
+        XCTAssertEqual(result.contentDeltas.joined(), "{\"ok\": true}")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
+
+    /// When `hasDoubleBrace` triggers a mid-stream JSON buffer flush on chunk 3 and the tail
+    /// is an ambiguous prefix of a stop sequence completed on chunk 4, the prefix must be
+    /// withheld across the flush boundary so neither the prefix nor the stop reaches the client.
+    func testStopSequenceStraddlingDoubleBraceFlushBoundaryIsNotLeaked() async throws {
+        let pieces = ["{\"note\": 1}", "{\"answer\": 2}", "\nEN", "D extra"]
+        let result = try await runStream(
+            for: chunks(pieces) + [info(stopReason: .stop, tokens: pieces.count)],
+            stopSequences: ["\nEND"])
+        XCTAssertEqual(result.contentDeltas.joined(), "{\"answer\": 2}")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
+
+    /// A false-alarm stop prefix held at the JSON buffer flush boundary must be released
+    /// once a later chunk disambiguates it, or when the stream ends without completing the stop.
+    func testFalseAlarmStopPrefixAtDoubleBraceFlushIsNotDropped() async throws {
+        let disambiguated = try await runStream(
+            for: chunks(["{\"note\": 1}", "{\"answer\": \"hi", "\nEN", "TER\"}"]) + [info(stopReason: .stop, tokens: 4)],
+            stopSequences: ["\nEND"])
+        XCTAssertEqual(disambiguated.contentDeltas.joined(), "{\"answer\": \"hi\nENTER\"}")
+        XCTAssertEqual(disambiguated.finishReasons, ["stop"])
+
+        let atEOF = try await runStream(
+            for: chunks(["{\"note\": 1}", "{\"answer\": \"hi", "\nEN"]) + [info(stopReason: .stop, tokens: 3)],
+            stopSequences: ["\nEND"])
+        XCTAssertEqual(atEOF.contentDeltas.joined(), "{\"answer\": \"hi\nEN")
+        XCTAssertEqual(atEOF.finishReasons, ["stop"])
+    }
+
+    /// When the 32-chunk flush cap triggers mid-stream and a stop sequence straddles chunks
+    /// 32 and 33, the stop prefix must not leak out of the flushed buffer.
+    func testStopSequenceStraddling32ChunkFlushBoundaryIsNotLeaked() async throws {
+        var pieces = ["{\"items\": ["]
+        for i in 0..<30 {
+            pieces.append("\(i), ")
+        }
+        pieces.append("30]}<|im_")  // chunk 32: hits 32-chunk cap with ambiguous stop tail
+        pieces.append("end|>junk")  // chunk 33: completes stop sequence
+        let expected = "{\"items\": [" + (0..<30).map { "\($0), " }.joined() + "30]}"
+        let result = try await runStream(
+            for: chunks(pieces) + [info(stopReason: .stop, tokens: pieces.count)],
+            stopSequences: ["<|im_end|>"])
+        XCTAssertEqual(result.contentDeltas.joined(), expected)
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
+
+    /// With thinking enabled in JSON mode, a stop sequence inside the buffer must still split
+    /// reasoning from JSON content and drain any partial tag held by `ThinkingStateTracker`.
+    func testStopSequenceInsideJSONBufferWithThinkingSplitsAndDrainsTracker() async throws {
+        let split = try await runStream(
+            for: [.chunk("<think>plan</think>{\"ok\":true}<|im_end|>junk", tokenId: 1)],
+            stopSequences: ["<|im_end|>"],
+            enableThinking: true)
+        XCTAssertEqual(split.reasoningDeltas.joined(), "plan")
+        XCTAssertEqual(split.contentDeltas.joined(), "{\"ok\":true}")
+        XCTAssertEqual(split.finishReasons, ["stop"])
+
+        let partialTag = try await runStream(
+            for: [.chunk("<think>plan<STOPignored", tokenId: 1)],
+            stopSequences: ["STOP"],
+            enableThinking: true)
+        XCTAssertEqual(partialTag.reasoningDeltas.joined(), "plan<")
+        XCTAssertEqual(partialTag.contentDeltas.joined(), "")
+        XCTAssertEqual(partialTag.finishReasons, ["stop"])
     }
 }

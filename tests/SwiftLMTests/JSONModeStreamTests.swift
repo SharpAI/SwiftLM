@@ -254,6 +254,33 @@ final class JSONModeStreamTests: XCTestCase {
         XCTAssertEqual(result.finishReasons, ["stop"])
     }
 
+    /// The flush trims trailing whitespace from the buffered text. A stop sequence that
+    /// starts with whitespace (`"\n\n"`, `"\nUser:"`) whose first character is the last one in
+    /// the buffer must still be held back across the flush boundary, otherwise the rest of
+    /// the stop sequence arrives in a later chunk with nothing to match against.
+    func testWhitespaceLedStopSequenceStraddlingDoubleBraceFlushIsNotLeaked() async throws {
+        let pieces = ["{\"note\": 1}", "{\"answer\": 2}", "\n", "\nextra"]
+        let result = try await runStream(
+            for: chunks(pieces) + [info(stopReason: .stop, tokens: pieces.count)],
+            stopSequences: ["\n\n"])
+        XCTAssertEqual(result.contentDeltas.joined(), "{\"answer\": 2}")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+
+        let user = try await runStream(
+            for: chunks(["{\"note\": 1}", "{\"answer\": 2}", "\n", "User: next"])
+                + [info(stopReason: .stop, tokens: 4)],
+            stopSequences: ["\nUser:"])
+        XCTAssertEqual(user.contentDeltas.joined(), "{\"answer\": 2}")
+        XCTAssertEqual(user.finishReasons, ["stop"])
+
+        // A false alarm must still release the held whitespace.
+        let falseAlarm = try await runStream(
+            for: chunks(["{\"note\": 1}", "{\"answer\": \"hi", "\n", "there\"}"])
+                + [info(stopReason: .stop, tokens: 4)],
+            stopSequences: ["\n\n"])
+        XCTAssertEqual(falseAlarm.contentDeltas.joined(), "{\"answer\": \"hi\nthere\"}")
+    }
+
     /// With thinking enabled in JSON mode, a stop sequence inside the buffer must still split
     /// reasoning from JSON content and drain any partial tag held by `ThinkingStateTracker`.
     func testStopSequenceInsideJSONBufferWithThinkingSplitsAndDrainsTracker() async throws {

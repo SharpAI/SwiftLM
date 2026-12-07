@@ -3441,16 +3441,26 @@ func handleChatStreaming(
             guard jsonBuffering else { return }
             jsonBuffering = false
             let cleaned = jsonModeFlushText(jsonBuffer)
+            let bufferedRaw = jsonBuffer
             jsonBuffer = ""
             fullText = cleaned
-            let surviving: String
+            var surviving = cleaned
+            heldStopTail = ""
             if holdStopTail {
-                let holdLength = pendingStopPrefixLength(cleaned, stopSequences: stopSequences)
-                surviving = String(cleaned.dropLast(holdLength))
-                heldStopTail = String(cleaned.suffix(holdLength))
-            } else {
-                surviving = cleaned
-                heldStopTail = ""
+                // `jsonModeFlushText` trims trailing whitespace, but a stop sequence can start
+                // with whitespace (`"\n\n"`, `"\nUser:"`) and have its first character as the last
+                // one in the buffer. The prefix is therefore looked for in the cleaned text
+                // plus the whitespace it dropped. When something is held, that whitespace
+                // stays in `fullText` so the sequence can still match once it completes, and
+                // a false alarm releases it instead of silently losing it.
+                let droppedTail = String(bufferedRaw.reversed().prefix(while: \.isWhitespace).reversed())
+                let candidate = cleaned + droppedTail
+                let holdLength = pendingStopPrefixLength(candidate, stopSequences: stopSequences)
+                if holdLength > 0 {
+                    fullText = candidate
+                    surviving = String(candidate.dropLast(holdLength))
+                    heldStopTail = String(candidate.suffix(holdLength))
+                }
             }
             emittedTextCount = surviving.count
             let (rText, cText) = enableThinking ? tracker.process(surviving) : ("", surviving)

@@ -157,4 +157,44 @@ final class JSONModeNonStreamingTests: XCTestCase {
         let result = try await respond(text: fenced, jsonMode: false)
         XCTAssertEqual(result.content, fenced)
     }
+
+    /// A valid object followed by prose containing braces must keep the object (review #291).
+    func testValidObjectFollowedByProseWithBraceKeepsTheObject() async throws {
+        let text = "{\"a\":1}\nNote: use {braces}"
+        XCTAssertEqual(cleanJSONModeResponse(text), text)
+        let result = try await respond(text: text)
+        XCTAssertEqual(result.content, text)
+    }
+
+    /// Fenced object followed by prose containing braces must keep the object (review #291).
+    func testFencedObjectFollowedByProseWithBraceKeepsTheObject() async throws {
+        let raw = "```json\n{\"a\":1}\n```\nLet me know if {you} need more"
+        let cleaned = cleanJSONModeResponse(raw)
+        XCTAssertTrue(cleaned.hasPrefix("{\"a\":1}"), "lost the object: \(cleaned.debugDescription)")
+        let result = try await respond(text: raw)
+        XCTAssertEqual(result.content, cleaned)
+    }
+
+    /// A closing fence with no opening fence (consumed by prompt/template) is still stripped.
+    func testClosingFenceWithoutOpeningFenceIsStripped() async throws {
+        XCTAssertEqual(cleanJSONModeResponse("{\"a\":1}\n```"), "{\"a\":1}")
+        XCTAssertEqual(cleanJSONModeResponse("{\"a\":1}\n```\n"), "{\"a\":1}")
+        let result = try await respond(text: "{\"a\":1}\n```")
+        XCTAssertEqual(result.content, "{\"a\":1}")
+    }
+
+    /// Trailing fence stripping must not disturb triple backticks inside JSON string values.
+    func testClosingFenceStripDoesNotTouchBackticksInsideStrings() {
+        let text = #"{"snippet":"```swift\nlet x = 1\n```"}"#
+        XCTAssertEqual(cleanJSONModeResponse(text), text)
+    }
+
+    /// Hallucinated leading object is dropped only when the second object completes the reply.
+    func testHallucinatedLeadingObjectIsDroppedOnlyWhenSecondObjectEndsReply() {
+        XCTAssertEqual(
+            cleanJSONModeResponse("{\"thought\":\"ok\"}\n{\"answer\":42}"),
+            "{\"answer\":42}")
+        let withTrailingProse = "{\"thought\":\"ok\"}\n{\"answer\":42}\nNote: done"
+        XCTAssertEqual(cleanJSONModeResponse(withTrailingProse), withTrailingProse)
+    }
 }

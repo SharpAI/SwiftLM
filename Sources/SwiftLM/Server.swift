@@ -3156,6 +3156,16 @@ struct ThinkingStateTracker {
                 if let range = startRange {
                     // Flush text before the tag as response content
                     content += String(buffer[buffer.startIndex..<range.lowerBound])
+                    // If the matched tag reaches the buffer boundary and is a proper prefix
+                    // of a longer tag (e.g. `<|channel>thought` before `\n` on Gemma 4),
+                    // hold only the tag for the next chunk so a trailing `\n` is consumed
+                    // as `<|channel>thought\n` rather than leaking into reasoning_content.
+                    if range.upperBound == buffer.endIndex,
+                       Self.isProperPrefixOfTag(buffer[range], in: Self.openTags)
+                    {
+                        buffer.removeSubrange(buffer.startIndex..<range.lowerBound)
+                        return (reasoning, content)
+                    }
                     buffer.removeSubrange(buffer.startIndex..<range.upperBound)
                     phase = .thinking
                 } else if isSuffixOfTag(buffer, tags: Self.openTags) {
@@ -3170,6 +3180,12 @@ struct ThinkingStateTracker {
                 if let range = endRange {
                     // Flush reasoning before the closing tag
                     reasoning += String(buffer[buffer.startIndex..<range.lowerBound])
+                    if range.upperBound == buffer.endIndex,
+                       Self.isProperPrefixOfTag(buffer[range], in: Self.closeTags)
+                    {
+                        buffer.removeSubrange(buffer.startIndex..<range.lowerBound)
+                        return (reasoning, content)
+                    }
                     buffer.removeSubrange(buffer.startIndex..<range.upperBound)
                     phase = .responding
                 } else if isSuffixOfTag(buffer, tags: Self.closeTags) {
@@ -3188,10 +3204,32 @@ struct ThinkingStateTracker {
     /// completed. Call once when generation ends, otherwise a response whose final
     /// characters look like the start of a tag (e.g. a trailing "<") is silently
     /// truncated (issue #108).
+    ///
+    /// If the buffer holds an exact tag retained only to check for a longer spelling
+    /// (such as `<|channel>thought` at end of stream), consume it rather than emitting
+    /// the raw control marker as ordinary text.
     mutating func flush() -> (reasoning: String, content: String) {
         defer { buffer = "" }
         guard !buffer.isEmpty else { return ("", "") }
-        return phase == .thinking ? (buffer, "") : ("", buffer)
+        switch phase {
+        case .responding:
+            if Self.openTags.contains(buffer) {
+                phase = .thinking
+                return ("", "")
+            }
+            return ("", buffer)
+        case .thinking:
+            if Self.closeTags.contains(buffer) {
+                phase = .responding
+                return ("", "")
+            }
+            return (buffer, "")
+        }
+    }
+
+    /// Whether `match` can still extend into a strictly longer tag in `tags`.
+    private static func isProperPrefixOfTag(_ match: Substring, in tags: [String]) -> Bool {
+        tags.contains { $0.count > match.count && $0.hasPrefix(match) }
     }
 
     /// Earliest match of any tag in `searchRange` (whole string by default), preferring

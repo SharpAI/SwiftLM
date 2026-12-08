@@ -120,4 +120,105 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(result.reasoning, "")
         XCTAssertEqual(result.content, "{\"expr\": \"a <")
     }
+
+    // MARK: - Split prefix-of-longer-tag handling (Gemma 4 `<|channel>thought` + `\n`)
+
+    /// Gemma 4 tokenizes `<|channel>thought\n` across chunk boundaries (`<|channel>`,
+    /// `thought`, `\n`). Matching `<|channel>thought` eagerly at the buffer end must not
+    /// leak the following `\n` into `reasoning_content`.
+    func testGemmaChannelThoughtSplitBeforeNewlineConsumesNewline() {
+        var tracker = ThinkingStateTracker(startInThinking: false)
+        var reasoning = ""
+        var content = ""
+        for chunk in ["<|channel>", "thought", "\n", "step 1", "<channel|>", "answer"] {
+            let (r, c) = tracker.process(chunk)
+            reasoning += r
+            content += c
+        }
+        let (fr, fc) = tracker.flush()
+        reasoning += fr
+        content += fc
+
+        XCTAssertEqual(reasoning, "step 1")
+        XCTAssertEqual(content, "answer")
+    }
+
+    /// Text preceding a held prefix-tag at the buffer end is emitted immediately while
+    /// the tag waits for the next chunk to disambiguate `<|channel>thought\n`.
+    func testGemmaChannelThoughtSplitWithLeadingContentPreservesContentAndConsumesNewline() {
+        var tracker = ThinkingStateTracker(startInThinking: false)
+        let first = tracker.process("Hello <|channel>thought")
+        XCTAssertEqual(first.reasoning, "")
+        XCTAssertEqual(first.content, "Hello ")
+
+        let second = tracker.process("\nstep 1<channel|> world")
+        let flushed = tracker.flush()
+        XCTAssertEqual(second.reasoning + flushed.reasoning, "step 1")
+        XCTAssertEqual(first.content + second.content + flushed.content, "Hello  world")
+    }
+
+    /// When `<|channel>thought` is followed by non-newline text or an immediate closer,
+    /// the shorter opener still takes effect cleanly.
+    func testGemmaChannelThoughtWithoutFollowingNewlineStillOpensThinking() {
+        var tracker = ThinkingStateTracker(startInThinking: false)
+        var reasoning = ""
+        var content = ""
+        for chunk in ["<|channel>", "thought", " step 1", "<channel|>", "answer"] {
+            let (r, c) = tracker.process(chunk)
+            reasoning += r
+            content += c
+        }
+        let (fr, fc) = tracker.flush()
+        XCTAssertEqual(reasoning + fr, " step 1")
+        XCTAssertEqual(content + fc, "answer")
+
+        var emptyTracker = ThinkingStateTracker(startInThinking: false)
+        let a = emptyTracker.process("<|channel>thought")
+        let b = emptyTracker.process("<channel|>answer")
+        let c = emptyTracker.flush()
+        XCTAssertEqual(a.reasoning + b.reasoning + c.reasoning, "")
+        XCTAssertEqual(a.content + b.content + c.content, "answer")
+    }
+
+    /// If the stream ends immediately after a held `<|channel>thought` opener, `flush()`
+    /// must consume the opener instead of leaking the raw control marker into `content`.
+    func testGemmaChannelThoughtAtEndOfStreamDoesNotLeakControlTag() {
+        var tracker = ThinkingStateTracker(startInThinking: false)
+        let first = tracker.process("prefix ")
+        let second = tracker.process("<|channel>thought")
+        let flushed = tracker.flush()
+
+        XCTAssertEqual(first.content + second.content + flushed.content, "prefix ")
+        XCTAssertEqual(first.reasoning + second.reasoning + flushed.reasoning, "")
+        XCTAssertEqual(tracker.phase, .thinking)
+    }
+
+    /// End-to-end streaming chat test for split Gemma 4 `<|channel>thought` + `\n`,
+    /// including when stop-sequence holdback delays the `\n` chunk.
+    func testHandleChatStreamingGemmaChannelThoughtSplitAcrossChunks() async throws {
+        let info = GenerateCompletionInfo(
+            promptTokenCount: 3,
+            generationTokenCount: 6,
+            promptTime: 0.01,
+            generationTime: 0.02,
+            stopReason: .stop
+        )
+        let events: [Generation] = [
+            .chunk("<|channel>", tokenId: 1),
+            .chunk("thought", tokenId: 2),
+            .chunk("\n", tokenId: 3),
+            .chunk("step 1", tokenId: 4),
+            .chunk("<channel|>", tokenId: 5),
+            .chunk("answer", tokenId: 6),
+            .info(info),
+        ]
+
+        let plain = try await streamDeltas(for: events)
+        XCTAssertEqual(plain.reasoning, "step 1")
+        XCTAssertEqual(plain.content, "answer")
+
+        let withStop = try await streamDeltas(for: events, stopSequences: ["\nEND"])
+        XCTAssertEqual(withStop.reasoning, "step 1")
+        XCTAssertEqual(withStop.content, "answer")
+    }
 }

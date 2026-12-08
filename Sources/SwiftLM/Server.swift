@@ -1170,7 +1170,7 @@ struct MLXServer: AsyncParsableCommand {
         // Final after the VLM→LLM fallback above; later closures capture this `let`.
         let loadedAsVision = isVision
         if loadedAsVision || isAudio {
-            print("[SwiftLM] Note: the prompt cache is only used for text requests on Gemma 4 VLM/Omni loads; other VLM/Omni models re-prefill each text prompt in full.")
+            print("[SwiftLM] Note: on VLM/Omni loads the prompt cache is used for text requests on Gemma 4 and Qwen3.5/3.6 only (Qwen not with --turbo-kv, --mtp or a draft model); other models re-prefill each text prompt in full.")
         }
 
         tracker.finish()

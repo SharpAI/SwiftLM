@@ -53,7 +53,7 @@ HOST="127.0.0.1"
 # and the 0.8B build is small enough to prefetch in CI.
 MODEL="${SWIFTLM_TEST_MODEL:-mlx-community/Qwen3.5-0.8B-MLX-4bit}"
 URL="http://${HOST}:${PORT}"
-PAYLOAD_DIR="${TMPDIR:-/tmp}/swiftlm-hybrid-cache"
+PAYLOAD_DIR="${TMPDIR:-/tmp}/swiftlm-hybrid-cache/$SWIFTLM_HYBRID_LOAD"
 MAX_WAIT=600  # 10 minutes for a cold model load
 
 PASS=0

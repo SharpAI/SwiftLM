@@ -130,7 +130,10 @@ let package = Package(
         ),
         .testTarget(
             name: "SwiftLMTests",
-            dependencies: ["SwiftLM", "MLXInferenceCore", "DFlash"]
+            dependencies: [
+                "SwiftLM", "MLXInferenceCore", "DFlash",
+                .product(name: "MLXRandom", package: "mlx-swift"),
+            ]
         )
     ]
 )

@@ -137,6 +137,8 @@ jobs:
           cp .build/release/SwiftLM release/
           cp .build/release/mlx.metallib release/
           cp LICENSE README.md release/
+          # BSD-3-Clause notice for the PyTorch-derived code compiled into the binary.
+          cp mlx-swift-lm/Libraries/MLXVLM/NOTICE_MLXVLM.md release/
           cd release
           # Verify the tarball will be self-contained before archiving
           ls -lh

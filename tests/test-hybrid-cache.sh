@@ -176,6 +176,16 @@ send() {
     jq -r '.choices[0].message.content // empty' "$out"
 }
 
+# True when a reply carries no information: no letter or digit at all (`!!!!`, ```), or one
+# character repeated. Two such replies can be identical, so the comparison alone would pass on
+# a broken model or a mismatched mlx.metallib.
+is_degenerate() {
+    printf '%s' "$1" | python3 -c '
+import sys
+s = "".join(sys.stdin.buffer.read().decode("utf-8", "replace").split())
+sys.exit(0 if not any(c.isalnum() for c in s) or (len(s) > 1 and len(set(s)) == 1) else 1)'
+}
+
 # ── Run ──────────────────────────────────────────────────────────────
 log "Building payloads in $PAYLOAD_DIR"
 build_payloads
@@ -250,6 +260,10 @@ fi
 # ── The assertion this whole script exists for ───────────────────────
 if [ -z "$RESUMED_CONTENT" ] || [ -z "$FULL_CONTENT" ]; then
     fail "Could not compare outputs (one side was empty)"
+elif is_degenerate "$RESUMED_CONTENT" || is_degenerate "$FULL_CONTENT"; then
+    fail "Degenerate output, so the resume comparison means nothing (see issue #280)"
+    echo "    resumed: $(echo "$RESUMED_CONTENT" | head -c 200)"
+    echo "    fresh  : $(echo "$FULL_CONTENT" | head -c 200)"
 elif [ "$RESUMED_CONTENT" = "$FULL_CONTENT" ]; then
     pass "Checkpoint resume == full prefill (byte-identical greedy output: $(echo "$RESUMED_CONTENT" | head -c 80))"
 else

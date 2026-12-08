@@ -639,7 +639,7 @@ struct MLXServer: AsyncParsableCommand {
     @Flag(name: .long, help: "Enable VLM (vision-language model) mode for image inputs")
     var vision: Bool = false
 
-    @Flag(name: .long, help: "Load a vision-capable checkpoint as a text-only LLM, skipping VLM auto-detection. Text-only workloads then get the prompt cache, which is still skipped for most VLM-loaded models (Gemma 4 text-only requests are cached)")
+    @Flag(name: .long, help: "Load a vision-capable checkpoint as a text-only LLM, skipping VLM auto-detection. Text-only workloads then get the prompt cache, which is still skipped for many VLM-loaded models (text-only requests on Gemma 4 and Qwen3.5/3.6 are cached)")
     var noVision: Bool = false
 
     @Flag(name: .long, help: "Enable ALM (audio-language model) mode for audio inputs")
@@ -2390,11 +2390,60 @@ func sliceText(_ text: LMInput.Text, from start: Int, to end: Int? = nil) -> LMI
     return text.tokens.ndim >= 2 ? text[0..., start ..< stop] : text[start ..< stop]
 }
 
+/// Whether `model` is a Qwen3.5/3.6 vision-language load whose text-only requests can resume
+/// from the hybrid prompt cache. The exact classes only: subclasses with their own forward
+/// have not been verified.
+func isQwenHybridVLM(_ model: any LanguageModel) -> Bool {
+    type(of: model) == MLXVLM.Qwen35.self || type(of: model) == MLXVLM.Qwen35MoE.self
+}
+
+/// The model state that continues a cached text-only prefix on those loads. Without images
+/// the M-RoPE position delta is always zero, so it is rebuilt here instead of being cached.
+func textOnlyContinuationState() -> LMOutput.State {
+    var state = LMOutput.State()
+    state[LMOutput.Key<MLXArray>("qwen35.ropeDeltas")] = MLXArray.zeros([1, 1], type: Int32.self)
+    return state
+}
+
+/// Brings `cache` to `boundary` for a hybrid prompt: restores the longest usable cached
+/// prefix, prefills the rest in segments (snapshotting the recurrent layers between them, so
+/// a later prompt that edits earlier history can resume from the last snapshot before the
+/// edit instead of from zero) and saves the result. `state` is handed to every segment.
+func prefillHybridPrompt(
+    text: LMInput.Text, promptTokens: [Int], boundary: Int, imStartId: Int?,
+    model: any LanguageModel, cache: [KVCache], parameters: GenerateParameters,
+    state: LMOutput.State?, promptCache: PromptCache
+) async throws {
+    let start = await promptCache.restoreExactPrefix(
+        newTokens: promptTokens, limit: boundary, into: cache) ?? 0
+    guard start < boundary else { return }
+    // TokenIterator.init prefills its input into `cache` (same chunking and SSD-streaming
+    // error handling as a cold prefill), then samples one token without feeding it back,
+    // so the cache ends at exactly its input's end.
+    let cuts = hybridCheckpointPositions(
+        promptTokens: promptTokens, imStartId: imStartId, start: start, boundary: boundary)
+    var checkpoints: [RecurrentCheckpoint] = []
+    var from = start
+    for stop in cuts + [boundary] {
+        _ = try TokenIterator(
+            input: LMInput(text: sliceText(text, from: from, to: stop)),
+            model: model, cache: cache, state: state, parameters: parameters)
+        if stop < boundary {
+            checkpoints.append(
+                RecurrentCheckpoint(position: stop, layers: recurrentSnapshot(cache)))
+        }
+        from = stop
+    }
+    await promptCache.save(
+        tokens: Array(promptTokens[..<boundary]), cache: cache, allowRecurrent: true,
+        checkpoints: checkpoints, resumedFrom: start)
+}
+
 /// Whether the prompt cache must be bypassed for a request.
 ///
-/// VLM/Omni loads are skipped except for models whose text-only path is stateless: the
-/// Qwen-VL family needs the LMOutput.State (ropeDeltas) of the cached prefix, which the
-/// cache does not store.
+/// VLM/Omni loads are skipped unless their text-only prefix can be continued: Gemma 4's path
+/// is stateless, and Qwen3.5 on the hybrid path gets its state back from
+/// `textOnlyContinuationState`. Other VLMs need state that the cache does not store.
 func shouldSkipPromptCache(
     isMultimodalRequest: Bool, kvBitsSet: Bool, isVLM: Bool, vlmTextCacheSafe: Bool
 ) -> Bool {
@@ -2853,13 +2902,19 @@ func handleChatCompletion(
         // produced with KVCacheSimple; restoring it into a QuantizedKVCache (or vice-versa)
         // is unsafe and produces incorrect results or runtime failures.
         //
-        // Skip it for VLM/Omni-loaded models too, except Gemma 4: models such as
-        // Qwen3.5/Qwen3-VL need the LMOutput.State (ropeDeltas) of the cached prefix, which
-        // the prompt cache does not store, whereas Gemma 4's text-only path is stateless.
-        // Checked on the model type rather than config.isVision so --audio
-        // (OmniModelFactory) loads are covered as well.
+        // Skip it for VLM/Omni-loaded models too, with two exceptions. Gemma 4's text-only
+        // path is stateless. Qwen3.5/3.6 needs the cached prefix's position state, which is
+        // rebuilt for text-only prompts, and only the hybrid path below passes it on, so the
+        // skip stays wherever that path would not run. Checked on the model type rather
+        // than config.isVision so --audio (OmniModelFactory) loads are covered as well.
         let isVLM = context.model is any VLMModel
-        let vlmTextCacheSafe = context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil
+        let imStartId = context.tokenizer.convertTokenToId("<|im_start|>")
+        let qwenHybridVLM = isQwenHybridVLM(context.model)
+            && draftModelRef == nil && !config.mtp && !config.turboKV
+            && hybridCacheBoundary(
+                promptTokens: promptTokens, imStartId: imStartId, cache: cache) != nil
+        let vlmTextCacheSafe = qwenHybridVLM
+            || (context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil)
         let skipPromptCache = shouldSkipPromptCache(
             isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
             isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe)
@@ -2877,8 +2932,7 @@ func handleChatCompletion(
         let hybridBoundary = (skipPromptCache || draftModelRef != nil || config.mtp || config.turboKV)
             ? nil
             : hybridCacheBoundary(
-                promptTokens: promptTokens,
-                imStartId: context.tokenizer.convertTokenToId("<|im_start|>"), cache: cache)
+                promptTokens: promptTokens, imStartId: imStartId, cache: cache)
         // ── Sliding-window (RotatingKVCache) prompt cache ──
         // Same reasoning as the hybrid path: the late save below runs one decode token after
         // the prompt, when the ring buffer no longer lines up with `promptTokens`. Snapshot
@@ -2915,38 +2969,15 @@ func handleChatCompletion(
         }
         var stream: AsyncStream<Generation>
         if let boundary = hybridBoundary {
-            let start = await promptCache.restoreExactPrefix(
-                newTokens: promptTokens, limit: boundary, into: cache) ?? 0
-            if start < boundary {
-                // TokenIterator.init prefills its input into `cache` (same chunking and
-                // SSD-streaming error handling as a cold prefill), then samples one token
-                // without feeding it back, so the cache ends at exactly its input's end.
-                // Prefill in segments, snapshotting the recurrent layers between them, so a
-                // later prompt that edits earlier history can resume from the last snapshot
-                // before the edit instead of from zero.
-                let cuts = hybridCheckpointPositions(
-                    promptTokens: promptTokens,
-                    imStartId: context.tokenizer.convertTokenToId("<|im_start|>"),
-                    start: start, boundary: boundary)
-                var checkpoints: [RecurrentCheckpoint] = []
-                var from = start
-                for stop in cuts + [boundary] {
-                    _ = try TokenIterator(
-                        input: LMInput(text: sliceText(lmInput.text, from: from, to: stop)),
-                        model: context.model, cache: cache, parameters: params)
-                    if stop < boundary {
-                        checkpoints.append(
-                            RecurrentCheckpoint(position: stop, layers: recurrentSnapshot(cache)))
-                    }
-                    from = stop
-                }
-                await promptCache.save(
-                    tokens: Array(promptTokens[..<boundary]), cache: cache, allowRecurrent: true,
-                    checkpoints: checkpoints, resumedFrom: start)
-            }
+            let state = qwenHybridVLM ? textOnlyContinuationState() : nil
+            try await prefillHybridPrompt(
+                text: lmInput.text, promptTokens: promptTokens, boundary: boundary,
+                imStartId: imStartId, model: context.model, cache: cache, parameters: params,
+                state: state, promptCache: promptCache)
             stream = try MLXLMCommon.generate(
                 input: LMInput(text: sliceText(lmInput.text, from: boundary)),
-                cache: cache, parameters: params, context: context, components: genComponents)
+                cache: cache, state: state, parameters: params, context: context,
+                components: genComponents)
         } else if let boundary = rotatingBoundary {
             var start = await promptCache.restore(newTokens: promptTokens, into: cache) ?? 0
             if start >= promptLength {

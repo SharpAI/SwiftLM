@@ -266,14 +266,15 @@ if grep -q "Loading VLM (vision-language model)" "$LOG_FILE" \
 else
     fail "No-draft: $MAIN_MODEL was not loaded as a VLM, so Test 7 did not cover the VLM path"
 fi
-# The earlier --draft-model runs never restore from the prompt cache, so any hit here
-# comes from the VLM server, which must bypass the cache.
-if grep -q "Prompt cache HIT" "$LOG_FILE"; then
-    fail "No-draft: the VLM server restored from the prompt cache"
-elif [ "$SERVER_ALIVE" = 0 ]; then
+# The earlier --draft-model runs never restore from the prompt cache, so a hit here comes
+# from the VLM server: the second request must resume from the first (#251). A warm
+# continuation is the path that failed on b769.
+if [ "$SERVER_ALIVE" = 0 ]; then
     fail "No-draft: the server exited during Test 7, so its log may be missing a prompt cache hit"
+elif grep -q "Prompt cache HIT" "$LOG_FILE"; then
+    pass "No-draft: the VLM server restored from the prompt cache"
 else
-    pass "No-draft: the VLM server bypassed the prompt cache"
+    fail "No-draft: the second VLM request did not restore from the prompt cache"
 fi
 
 # ── Results ──────────────────────────────────────────────────────────

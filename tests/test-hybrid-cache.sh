@@ -33,6 +33,19 @@
 
 set -uo pipefail
 
+# Two passes: the text-only load (--no-vision) and the vision load (--vision), whose
+# text-only requests use the same hybrid cache (#251). SWIFTLM_HYBRID_LOAD picks one.
+if [ -z "${SWIFTLM_HYBRID_LOAD:-}" ]; then
+    status=0
+    for load in text vision; do
+        echo "=== hybrid-cache: $load load ==="
+        SWIFTLM_HYBRID_LOAD="$load" bash "$0" "$@" || status=1
+    done
+    exit "$status"
+fi
+LOAD_FLAGS=(--no-vision)
+[ "$SWIFTLM_HYBRID_LOAD" = "vision" ] && LOAD_FLAGS=(--vision)
+
 BINARY="${1:-.build/release/SwiftLM}"
 PORT="${2:-15417}"
 HOST="127.0.0.1"
@@ -40,7 +53,7 @@ HOST="127.0.0.1"
 # and the 0.8B build is small enough to prefetch in CI.
 MODEL="${SWIFTLM_TEST_MODEL:-mlx-community/Qwen3.5-0.8B-MLX-4bit}"
 URL="http://${HOST}:${PORT}"
-PAYLOAD_DIR="${TMPDIR:-/tmp}/swiftlm-hybrid-cache"
+PAYLOAD_DIR="${TMPDIR:-/tmp}/swiftlm-hybrid-cache/$SWIFTLM_HYBRID_LOAD"
 MAX_WAIT=600  # 10 minutes for a cold model load
 
 PASS=0
@@ -137,7 +150,7 @@ PY
 start_server() {
     local log_file="$1"
     : > "$log_file"
-    "$BINARY" --model "$MODEL" --port "$PORT" --host "$HOST" --no-vision \
+    "$BINARY" --model "$MODEL" --port "$PORT" --host "$HOST" "${LOAD_FLAGS[@]}" \
         > "$log_file" 2>&1 &
     SERVER_PID=$!
 

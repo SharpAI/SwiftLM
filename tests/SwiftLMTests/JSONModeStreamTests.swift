@@ -300,4 +300,99 @@ final class JSONModeStreamTests: XCTestCase {
         XCTAssertEqual(partialTag.contentDeltas.joined(), "")
         XCTAssertEqual(partialTag.finishReasons, ["stop"])
     }
+
+    // MARK: Mid-stream flush whitespace & trailing prose with braces
+
+    /// A mid-stream flush at `hasDoubleBrace` must preserve trailing whitespace on the flush
+    /// chunk even when no stop sequence begins with whitespace (the default). Trimming the
+    /// buffer end mid-stream silently glued adjacent words together inside JSON strings.
+    func testMidStreamDoubleBraceFlushPreservesTrailingWhitespaceWithoutWhitespaceStop() async throws {
+        let nested = try await runStream(
+            for: chunks(["{\"user\": ", "{\"name\": ", "\"Jane ", "Doe\"}}"])
+                + [info(stopReason: .stop, tokens: 4)],
+            stopSequences: ["<|im_end|>"])
+        XCTAssertEqual(nested.contentDeltas.joined(), "{\"user\": {\"name\": \"Jane Doe\"}}")
+        XCTAssertEqual(nested.finishReasons, ["stop"])
+
+        let newline = try await runStream(
+            for: chunks(["{\"note\": 1}", "{\"answer\": \"hi", "\n", "there\"}"])
+                + [info(stopReason: .stop, tokens: 4)],
+            stopSequences: ["<|im_end|>"])
+        XCTAssertEqual(newline.contentDeltas.joined(), "{\"answer\": \"hi\nthere\"}")
+        XCTAssertEqual(newline.finishReasons, ["stop"])
+
+        // Preserving trailing whitespace must keep `fullText` and `emittedTextCount` aligned
+        // for a stop sequence arriving in a later chunk.
+        let laterStop = try await runStream(
+            for: chunks(["{\"user\": ", "{\"name\": ", "\"Jane ", "Doe\"}}<|im_end|>tail"])
+                + [info(stopReason: .stop, tokens: 4)],
+            stopSequences: ["<|im_end|>"])
+        XCTAssertEqual(laterStop.contentDeltas.joined(), "{\"user\": {\"name\": \"Jane Doe\"}}")
+        XCTAssertEqual(laterStop.finishReasons, ["stop"])
+    }
+
+    /// The 32-chunk flush cap can fire in the middle of a JSON string or a thinking block;
+    /// trailing whitespace on chunk 32 must survive into the next chunk.
+    func testMidStream32ChunkFlushPreservesTrailingWhitespaceInContentAndThinking() async throws {
+        var jsonPieces = ["{\"text\": \""]
+        for i in 0..<30 {
+            jsonPieces.append("w\(i) ")
+        }
+        jsonPieces.append("hello ")  // chunk 32: hits 32-chunk cap with trailing space
+        jsonPieces.append("world\"}")
+        let expectedJSON = "{\"text\": \"" + (0..<30).map { "w\($0) " }.joined() + "hello world\"}"
+        let jsonResult = try await runStream(
+            for: chunks(jsonPieces) + [info(stopReason: .stop, tokens: jsonPieces.count)],
+            stopSequences: ["<|im_end|>"])
+        XCTAssertEqual(jsonResult.contentDeltas.joined(), expectedJSON)
+        XCTAssertEqual(jsonResult.finishReasons, ["stop"])
+
+        var thinkPieces = ["<think>"]
+        for i in 0..<30 {
+            thinkPieces.append("s\(i) ")
+        }
+        thinkPieces.append("step ")  // chunk 32: hits 32-chunk cap mid-reasoning with trailing space
+        thinkPieces.append("done</think>{\"ok\":true}")
+        let expectedReasoning = (0..<30).map { "s\($0) " }.joined() + "step done"
+        let thinkResult = try await runStream(
+            for: chunks(thinkPieces) + [info(stopReason: .stop, tokens: thinkPieces.count)],
+            stopSequences: ["<|im_end|>"],
+            enableThinking: true)
+        XCTAssertEqual(thinkResult.reasoningDeltas.joined(), expectedReasoning)
+        XCTAssertEqual(thinkResult.contentDeltas.joined(), "{\"ok\":true}")
+        XCTAssertEqual(thinkResult.finishReasons, ["stop"])
+    }
+
+    /// A whitespace-only buffer hitting the 32-chunk cap must not emit leading whitespace,
+    /// while still holding only the trailing prefix of any whitespace-led stop sequence.
+    func testMidStream32ChunkWhitespaceOnlyBufferDoesNotEmitLeadingWhitespace() async throws {
+        let leadingOnly = Array(repeating: " ", count: 32) + ["{\"ok\":true}"]
+        let normal = try await runStream(
+            for: chunks(leadingOnly) + [info(stopReason: .stop, tokens: leadingOnly.count)],
+            stopSequences: ["<|im_end|>"])
+        XCTAssertEqual(normal.contentDeltas.joined(), "{\"ok\":true}")
+        XCTAssertEqual(normal.finishReasons, ["stop"])
+
+        let stopLed = Array(repeating: " ", count: 31) + ["\n", "User: next"]
+        let stopped = try await runStream(
+            for: chunks(stopLed) + [info(stopReason: .stop, tokens: stopLed.count)],
+            stopSequences: ["\nUser:"])
+        XCTAssertEqual(stopped.contentDeltas.joined(), "")
+        XCTAssertEqual(stopped.finishReasons, ["stop"])
+    }
+
+    /// Matching non-streaming `dropLeadingHallucinatedObject`: a valid JSON object followed
+    /// by non-whitespace prose containing `{` must not discard the valid object and emit
+    /// from the prose brace onward.
+    func testValidObjectFollowedByProseWithBraceIsNotDestroyedInFlushAndStream() async throws {
+        let text = "{\"a\": 1}\nNote: use {braces}"
+        XCTAssertEqual(jsonModeFlushText(text), text)
+
+        let streamed = try await runStream(
+            for: chunks(["{\"a\": 1}", "\nNote: ", "use {braces}", " here"])
+                + [info(stopReason: .stop, tokens: 4)],
+            stopSequences: ["<|im_end|>"])
+        XCTAssertEqual(streamed.contentDeltas.joined(), "{\"a\": 1}\nNote: use {braces} here")
+        XCTAssertEqual(streamed.finishReasons, ["stop"])
+    }
 }

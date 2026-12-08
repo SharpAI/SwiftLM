@@ -3301,42 +3301,26 @@ func startSSEKeepalive(
 }
 
 /// What a JSON-mode stream sends for its buffered opening: the reply itself, unless a
-/// complete object precedes a second one; then the first is a hallucinated prefix and
-/// only the text from the second `{` on goes out. The earlier rule cut at the second `{`
-/// wherever it was, which turned `{"user": {"name": "Bob"}}` into `{"name": "Bob"}}`
-/// (#233). Braces inside JSON string literals are ignored so an unbalanced brace in a
-/// string value cannot trigger a false split.
-func jsonModeFlushText(_ buffered: String) -> String {
-    let trimmed = buffered.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard trimmed.hasPrefix("{") else { return trimmed }
-    var depth = 0
-    var inString = false
-    var escaped = false
-    for i in trimmed.indices {
-        let ch = trimmed[i]
-        if inString {
-            if escaped {
-                escaped = false
-            } else if ch == "\\" {
-                escaped = true
-            } else if ch == "\"" {
-                inString = false
-            }
-            continue
-        }
-        switch ch {
-        case "\"": inString = true
-        case "{": depth += 1
-        case "}": depth -= 1
-        default: continue
-        }
-        if depth == 0 {
-            let rest = trimmed[trimmed.index(after: i)...]
-            if let next = rest.firstIndex(of: "{") {
-                return String(trimmed[next...])
-            }
-            return trimmed
-        }
+/// complete object is immediately followed (after optional whitespace) by a second `{`;
+/// then the first is a hallucinated prefix and only the text from the second `{` on goes
+/// out. The earlier rule cut at the second `{` wherever it was, which turned
+/// `{"user": {"name": "Bob"}}` into `{"name": "Bob"}}` (#233) and broke valid objects
+/// followed by prose containing `{braces}`. Braces inside JSON string literals are ignored
+/// via `jsonObjectEnd`.
+///
+/// Pass `trimTrailingWhitespace: false` for mid-stream flushes so trailing spaces or
+/// newlines inside an in-progress JSON string or reasoning span are not lost across the
+/// flush boundary.
+func jsonModeFlushText(_ buffered: String, trimTrailingWhitespace: Bool = true) -> String {
+    let trimmed = trimTrailingWhitespace
+        ? buffered.trimmingCharacters(in: .whitespacesAndNewlines)
+        : String(buffered.drop(while: \.isWhitespace))
+    guard trimmed.hasPrefix("{"), let firstEnd = jsonObjectEnd(in: trimmed, from: trimmed.startIndex) else {
+        return trimmed
+    }
+    let rest = trimmed[firstEnd...].drop(while: \.isWhitespace)
+    if rest.first == "{" {
+        return String(rest)
     }
     return trimmed
 }
@@ -3574,33 +3558,34 @@ func handleChatStreaming(
         // arrives as one chunk; without the end-of-stream flush a JSON-mode stream carried
         // no content at all (#233).
         //
-        // When flushing mid-stream (`holdStopTail == true`), any ambiguous stop-sequence
+        // When flushing mid-stream (`holdStopTail == true`), trailing whitespace on non-empty
+        // buffered text is preserved so spaces/newlines inside an in-progress JSON string or
+        // reasoning block are not dropped across the flush boundary, any ambiguous stop-sequence
         // prefix at the tail is held back in `heldStopTail`, and `fullText` is synced to
         // `cleaned` so post-flush stop checks and `emittedTextCount` stay aligned even when
         // a hallucinated prefix object or leading whitespace was stripped.
         func flushJSONBuffer(holdStopTail: Bool = false) {
             guard jsonBuffering else { return }
             jsonBuffering = false
-            let cleaned = jsonModeFlushText(jsonBuffer)
             let bufferedRaw = jsonBuffer
+            let cleaned = jsonModeFlushText(bufferedRaw, trimTrailingWhitespace: !holdStopTail)
             jsonBuffer = ""
             fullText = cleaned
             var surviving = cleaned
             heldStopTail = ""
             if holdStopTail {
-                // `jsonModeFlushText` trims trailing whitespace, but a stop sequence can start
-                // with whitespace (`"\n\n"`, `"\nUser:"`) and have its first character as the last
-                // one in the buffer. The prefix is therefore looked for in the cleaned text
-                // plus the whitespace it dropped. When something is held, that whitespace
-                // stays in `fullText` so the sequence can still match once it completes, and
-                // a false alarm releases it instead of silently losing it.
-                let droppedTail = String(bufferedRaw.reversed().prefix(while: \.isWhitespace).reversed())
-                let candidate = cleaned + droppedTail
-                let holdLength = pendingStopPrefixLength(candidate, stopSequences: stopSequences)
-                if holdLength > 0 {
-                    fullText = candidate
-                    surviving = String(candidate.dropLast(holdLength))
-                    heldStopTail = String(candidate.suffix(holdLength))
+                if !cleaned.isEmpty {
+                    let holdLength = pendingStopPrefixLength(cleaned, stopSequences: stopSequences)
+                    surviving = String(cleaned.dropLast(holdLength))
+                    heldStopTail = String(cleaned.suffix(holdLength))
+                } else {
+                    // The buffer was whitespace-only: strip leading whitespace as normal,
+                    // keeping only any trailing prefix of a whitespace-led stop sequence.
+                    let holdLength = pendingStopPrefixLength(bufferedRaw, stopSequences: stopSequences)
+                    if holdLength > 0 {
+                        heldStopTail = String(bufferedRaw.suffix(holdLength))
+                        fullText = heldStopTail
+                    }
                 }
             }
             emittedTextCount = surviving.count

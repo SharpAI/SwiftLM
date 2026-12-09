@@ -4132,6 +4132,7 @@ func handleTextCompletion(
     let minP = compReq.minP.map(Float.init) ?? config.minP ?? 0.0
     let repeatPenalty = compReq.repetitionPenalty.map(Float.init) ?? config.repeatPenalty
     let stopSequences = compReq.stop?.values ?? []
+    let includeUsage = compReq.streamOptions?.includeUsage ?? false
 
     var generateParams = GenerateParameters(
         maxTokens: tokenLimit,
@@ -4181,7 +4182,8 @@ func handleTextCompletion(
         return handleTextStreaming(
             startGeneration: generateText,
             modelId: modelId, stopSequences: stopSequences,
-            promptTokenCount: promptTokenCount, slot: slot, stats: stats,
+            promptTokenCount: promptTokenCount, includeUsage: includeUsage,
+            slot: slot, stats: stats,
             genStart: genStart, emitPrefillProgress: emitPrefillProgress
         )
     } else {
@@ -4203,6 +4205,7 @@ func handleTextStreaming(
     modelId: String,
     stopSequences: [String],
     promptTokenCount: Int,
+    includeUsage: Bool = false,
     slot: GenerationSlot,
     stats: ServerStats,
     genStart: Date,
@@ -4261,7 +4264,7 @@ func handleTextStreaming(
             stream = try await startGeneration()
         } catch {
             _ = cont.yield(sseErrorChunk(error))
-            _ = cont.yield("data: [DONE]\n\n")
+            _ = cont.yield("data: [DONE]\r\n\r\n")
             await slot.finishStats(fallback: stats)
             cont.finish()
             return
@@ -4298,7 +4301,16 @@ func handleTextStreaming(
                         cont.yield(sseTextChunk(modelId: modelId, text: remainder, finishReason: nil, id: streamId, created: streamCreated))
                     }
                     cont.yield(sseTextChunk(modelId: modelId, text: "", finishReason: "stop", id: streamId, created: streamCreated))
-                    cont.yield("data: [DONE]\n\n")
+                    if includeUsage {
+                        let genDur = Date().timeIntervalSince(genStart)
+                        let genTokPerSec = genDur > 0 ? Double(completionTokenCount) / genDur : 0
+                        cont.yield(sseUsageChunk(
+                            modelId: modelId, promptTokens: promptTokenCount,
+                            completionTokens: completionTokenCount, tokPerSec: genTokPerSec,
+                            durationMs: genDur * 1000, object: "text_completion",
+                            id: streamId, created: streamCreated))
+                    }
+                    cont.yield("data: [DONE]\r\n\r\n")
                     cont.finish()
                     stopped = true
                 } else {
@@ -4337,7 +4349,17 @@ func handleTextStreaming(
                         heldStopTail = ""
                     }
                     cont.yield(sseTextChunk(modelId: modelId, text: "", finishReason: reason, id: streamId, created: streamCreated))
-                    cont.yield("data: [DONE]\n\n")
+                    if includeUsage {
+                        let genDur = Date().timeIntervalSince(genStart)
+                        let genTokPerSec = genDur > 0 ? Double(completionTokenCount) / genDur : 0
+                        cont.yield(sseUsageChunk(
+                            modelId: modelId, promptTokens: promptTokenCount,
+                            completionTokens: completionTokenCount, tokPerSec: genTokPerSec,
+                            durationMs: genDur * 1000, object: "text_completion",
+                            id: streamId, created: streamCreated))
+                    }
+                    cont.yield("data: [DONE]\r\n\r\n")
+                    stopped = true
                     cont.finish()
                 }
             default:
@@ -5055,6 +5077,7 @@ func sseUsageChunk(
     completionTokens: Int,
     tokPerSec: Double? = nil,
     durationMs: Double? = nil,
+    object: String = "chat.completion.chunk",
     id: String = "chatcmpl-\(UUID().uuidString)",
     created: Int = Int(Date().timeIntervalSince1970)
 ) -> String {
@@ -5072,7 +5095,7 @@ func sseUsageChunk(
     }
     let chunk: [String: Any] = [
         "id": id,
-        "object": "chat.completion.chunk",
+        "object": object,
         "created": created,
         "model": modelId,
         "choices": [] as [[String: Any]],
@@ -5480,6 +5503,7 @@ struct TextCompletionRequest: Decodable {
     let repetitionPenalty: Double?
     let stop: StopSequences?
     let seed: Int?
+    let streamOptions: StreamOptions?
 
     enum CodingKeys: String, CodingKey {
         case model, prompt, stream, temperature, stop, seed
@@ -5488,6 +5512,7 @@ struct TextCompletionRequest: Decodable {
         case topK = "top_k"
         case minP = "min_p"
         case repetitionPenalty = "repetition_penalty"
+        case streamOptions = "stream_options"
     }
 }
 

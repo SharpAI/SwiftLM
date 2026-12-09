@@ -3505,6 +3505,8 @@ func handleChatStreaming(
     let keepaliveTask = startSSEKeepalive(cont)
 
     let consumerTask: Task<Void, Never> = Task {
+        let streamId = "chatcmpl-\(UUID().uuidString)"
+        let streamCreated = Int(Date().timeIntervalSince1970)
         var hasToolCalls = false
         var toolCallIndex = 0
         var completionTokenCount = 0
@@ -3560,23 +3562,27 @@ func handleChatStreaming(
                 cont.yield(sseChunk(modelId: modelId,
                                     reasoningContent: reasoningText.isEmpty ? nil : reasoningText,
                                     content: contentText.isEmpty ? nil : contentText,
-                                    finishReason: nil))
+                                    finishReason: nil,
+                                    id: streamId, created: streamCreated))
             }
             // Drain anything still held for a partial tag that never completed.
             if enableThinking {
                 let (r, c) = tracker.flush()
                 if !r.isEmpty || !c.isEmpty {
                     cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
-                                        content: c.isEmpty ? nil : c, finishReason: nil))
+                                        content: c.isEmpty ? nil : c, finishReason: nil,
+                                        id: streamId, created: streamCreated))
                 }
             }
-            cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil, finishReason: "stop"))
+            cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil,
+                                finishReason: hasToolCalls ? "tool_calls" : "stop",
+                                id: streamId, created: streamCreated))
             // Stopping here means `.info` never arrives, so usage is the chunk
             // count: a slight undercount if the decoder buffered any tokens.
             let genDur = Date().timeIntervalSince(genStart)
             let genTokPerSec = genDur > 0 ? Double(completionTokenCount) / genDur : 0
             if includeUsage {
-                cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, tokPerSec: genTokPerSec, durationMs: genDur * 1000))
+                cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, tokPerSec: genTokPerSec, durationMs: genDur * 1000, id: streamId, created: streamCreated))
             }
             cont.yield("data: [DONE]\r\n\r\n")
             cont.finish()
@@ -3626,8 +3632,35 @@ func handleChatStreaming(
                     modelId: modelId,
                     reasoningContent: rText.isEmpty ? nil : rText,
                     content: cText.isEmpty ? nil : cText,
-                    finishReason: nil
+                    finishReason: nil,
+                    id: streamId, created: streamCreated
                 ))
+            }
+        }
+        // Drains any buffered JSON prefix, withheld stop-sequence tail, and partial
+        // thinking tag so pending text is emitted in wire order before a tool call
+        // or before closing the stream.
+        func flushPendingText() {
+            flushJSONBuffer()
+            if !heldStopTail.isEmpty {
+                let (r, c) = enableThinking
+                    ? tracker.process(heldStopTail) : ("", heldStopTail)
+                heldStopTail = ""
+                if !r.isEmpty || !c.isEmpty {
+                    cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
+                                        content: c.isEmpty ? nil : c, finishReason: nil,
+                                        id: streamId, created: streamCreated))
+                }
+            }
+            if enableThinking {
+                let (r, c) = tracker.flush()
+                if !r.isEmpty || !c.isEmpty {
+                    cont.yield(sseChunk(modelId: modelId,
+                                        reasoningContent: r.isEmpty ? nil : r,
+                                        content: c.isEmpty ? nil : c,
+                                        finishReason: nil,
+                                        id: streamId, created: streamCreated))
+                }
             }
         }
 
@@ -3729,7 +3762,8 @@ func handleChatStreaming(
                             modelId: modelId,
                             reasoningContent: hasReasoning ? reasoningText : nil,
                             content: hasContent ? contentText : nil,
-                            finishReason: nil
+                            finishReason: nil,
+                            id: streamId, created: streamCreated
                         ))
                     }
                     // If tracker buffer is holding a partial tag, nothing to emit yet — that's fine.
@@ -3741,9 +3775,24 @@ func handleChatStreaming(
                 print("[SwiftLM] Dropped tool call: tool=\(tc.function.name) is not allowed by tool_choice")
 
             case .toolCall(let tc):
+                if firstToken {
+                    heartbeatTask?.cancel()
+                    heartbeatTask = nil
+                    activePrefillProgressHook = nil
+                    await prefillState.finish()
+                    firstToken = false
+                }
+                // Flush any text still buffered before the tool call (JSON prefix buffer,
+                // withheld stop-sequence tail, or partial thinking tag) so wire ordering
+                // stays intact, and reset the stop-scan window so post-tool text cannot
+                // stitch with pre-tool text into a spurious stop-sequence match.
+                flushPendingText()
+                fullText = ""
+                emittedTextCount = 0
+                unscannedStopChars = 0
                 hasToolCalls = true
                 let argsJson = serializeToolCallArgs(tc.function.arguments)
-                cont.yield(sseToolCallChunk(modelId: modelId, index: toolCallIndex, name: tc.function.name, arguments: argsJson))
+                cont.yield(sseToolCallChunk(modelId: modelId, index: toolCallIndex, name: tc.function.name, arguments: argsJson, id: streamId, created: streamCreated))
                 toolCallIndex += 1
 
             case .rejectedToolCall(let rejection):
@@ -3781,36 +3830,14 @@ func handleChatStreaming(
                     @unknown default:
                         reason = "stop"
                     }
-                    // A JSON-mode reply shorter than the flush threshold is still in the
-                    // buffer; it goes out before the finish chunk.
-                    flushJSONBuffer()
-                    // The withheld tail never became a stop sequence, so it is ordinary
-                    // output and must not be dropped.
-                    if !heldStopTail.isEmpty {
-                        let (r, c) = enableThinking
-                            ? tracker.process(heldStopTail) : ("", heldStopTail)
-                        heldStopTail = ""
-                        if !r.isEmpty || !c.isEmpty {
-                            cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
-                                                content: c.isEmpty ? nil : c, finishReason: nil))
-                        }
-                    }
-                    // Drain text the tracker was holding on a partial tag that never
-                    // completed, otherwise the tail of the response is dropped (#108).
-                    if enableThinking {
-                        let (r, c) = tracker.flush()
-                        if !r.isEmpty || !c.isEmpty {
-                            cont.yield(sseChunk(modelId: modelId,
-                                                reasoningContent: r.isEmpty ? nil : r,
-                                                content: c.isEmpty ? nil : c,
-                                                finishReason: nil))
-                        }
-                    }
-                    cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil, finishReason: reason))
+                    // Flush any buffered JSON prefix, withheld stop-sequence tail, or
+                    // partial thinking tag before the finish chunk (#108, #233).
+                    flushPendingText()
+                    cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil, finishReason: reason, id: streamId, created: streamCreated))
                     let genDur = Date().timeIntervalSince(genStart)
                     let genTokPerSec = genDur > 0 ? Double(completionTokenCount) / genDur : 0
                     if includeUsage {
-                        cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, tokPerSec: genTokPerSec, durationMs: genDur * 1000))
+                        cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, tokPerSec: genTokPerSec, durationMs: genDur * 1000, id: streamId, created: streamCreated))
                     }
                     cont.yield("data: [DONE]\r\n\r\n")
                     cont.finish()
@@ -3852,24 +3879,7 @@ func handleChatStreaming(
         // held in the thinking tracker waiting on a partial tag, and in JSON mode the
         // whole buffered reply.
         if !stopped {
-            flushJSONBuffer()
-        }
-        if !stopped && !heldStopTail.isEmpty {
-            let (r, c) = enableThinking ? tracker.process(heldStopTail) : ("", heldStopTail)
-            heldStopTail = ""
-            if !r.isEmpty || !c.isEmpty {
-                cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
-                                    content: c.isEmpty ? nil : c, finishReason: nil))
-            }
-        }
-        if !stopped && enableThinking {
-            let (r, c) = tracker.flush()
-            if !r.isEmpty || !c.isEmpty {
-                cont.yield(sseChunk(modelId: modelId,
-                                    reasoningContent: r.isEmpty ? nil : r,
-                                    content: c.isEmpty ? nil : c,
-                                    finishReason: nil))
-            }
+            flushPendingText()
         }
         let duration = Date().timeIntervalSince(genStart)
         await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
@@ -4023,7 +4033,7 @@ func handleChatNonStreaming(
                     reasoningContent: reasoningContent,
                     toolCalls: hasToolCalls ? collectedToolCalls : nil
                 ),
-                finishReason: hasToolCalls ? "tool_calls" : finishReason
+                finishReason: (hasToolCalls && finishReason != "length") ? "tool_calls" : finishReason
             )
         ],
         usage: TokenUsage(promptTokens: promptTokenCount, completionTokens: completionTokenCount, totalTokens: totalTokens),
@@ -4226,6 +4236,8 @@ func handleTextStreaming(
     cont.yield(": connected\r\n\r\n")
     let keepaliveTask = startSSEKeepalive(cont)
     let consumerTask: Task<Void, Never> = Task {
+        let streamId = "cmpl-\(UUID().uuidString)"
+        let streamCreated = Int(Date().timeIntervalSince1970)
         var completionTokenCount = 0
         var fullText = ""
         var stopped = false
@@ -4283,9 +4295,9 @@ func handleTextStreaming(
                     let remainder = String(
                         trimmedText.dropFirst(min(emittedTextCount, trimmedText.count)))
                     if !remainder.isEmpty {
-                        cont.yield(sseTextChunk(modelId: modelId, text: remainder, finishReason: nil))
+                        cont.yield(sseTextChunk(modelId: modelId, text: remainder, finishReason: nil, id: streamId, created: streamCreated))
                     }
-                    cont.yield(sseTextChunk(modelId: modelId, text: "", finishReason: "stop"))
+                    cont.yield(sseTextChunk(modelId: modelId, text: "", finishReason: "stop", id: streamId, created: streamCreated))
                     cont.yield("data: [DONE]\n\n")
                     cont.finish()
                     stopped = true
@@ -4296,7 +4308,7 @@ func handleTextStreaming(
                     heldStopTail = String(candidate.suffix(holdLength))
                     if !releasable.isEmpty {
                         emittedTextCount += releasable.count
-                        cont.yield(sseTextChunk(modelId: modelId, text: releasable, finishReason: nil))
+                        cont.yield(sseTextChunk(modelId: modelId, text: releasable, finishReason: nil, id: streamId, created: streamCreated))
                     }
                 }
             case .toolCall, .rejectedToolCall:
@@ -4321,10 +4333,10 @@ func handleTextStreaming(
                         reason = "stop"
                     }
                     if !heldStopTail.isEmpty {
-                        cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil))
+                        cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil, id: streamId, created: streamCreated))
                         heldStopTail = ""
                     }
-                    cont.yield(sseTextChunk(modelId: modelId, text: "", finishReason: reason))
+                    cont.yield(sseTextChunk(modelId: modelId, text: "", finishReason: reason, id: streamId, created: streamCreated))
                     cont.yield("data: [DONE]\n\n")
                     cont.finish()
                 }
@@ -4337,7 +4349,7 @@ func handleTextStreaming(
         // The tail never became a stop sequence, so it is ordinary output. Normally
         // released above; this covers a stream that ends without an .info event.
         if !stopped && !heldStopTail.isEmpty {
-            cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil))
+            cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil, id: streamId, created: streamCreated))
             heldStopTail = ""
         }
         let duration = Date().timeIntervalSince(genStart)
@@ -4973,7 +4985,14 @@ func sseErrorChunk(_ error: Error) -> String {
 /// - reasoningContent: if non-nil, added to delta as "reasoning_content" (llama-server thinking style)
 /// - content: if non-nil, added to delta as "content" (standard response text)
 /// Both may be nil simultaneously (used for the final finish_reason chunk).
-func sseChunk(modelId: String, reasoningContent: String?, content: String?, finishReason: String?) -> String {
+func sseChunk(
+    modelId: String,
+    reasoningContent: String?,
+    content: String?,
+    finishReason: String?,
+    id: String = "chatcmpl-\(UUID().uuidString)",
+    created: Int = Int(Date().timeIntervalSince1970)
+) -> String {
     var deltaObj: [String: Any] = [:]
     // Always include role on the very first chunk when we have content
     if reasoningContent != nil || content != nil {
@@ -4993,9 +5012,9 @@ func sseChunk(modelId: String, reasoningContent: String?, content: String?, fini
         choiceObj["finish_reason"] = finishReason
     }
     let chunk: [String: Any] = [
-        "id": "chatcmpl-\(UUID().uuidString)",
+        "id": id,
         "object": "chat.completion.chunk",
-        "created": Int(Date().timeIntervalSince1970),
+        "created": created,
         "model": modelId,
         "choices": [choiceObj]
     ]
@@ -5030,7 +5049,15 @@ func ssePrefillChunk(nPast: Int = 0, promptTokens: Int, elapsedSeconds: Int) -> 
     return "event: prefill_progress\r\ndata: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
 }
 
-func sseUsageChunk(modelId: String, promptTokens: Int, completionTokens: Int, tokPerSec: Double? = nil, durationMs: Double? = nil) -> String {
+func sseUsageChunk(
+    modelId: String,
+    promptTokens: Int,
+    completionTokens: Int,
+    tokPerSec: Double? = nil,
+    durationMs: Double? = nil,
+    id: String = "chatcmpl-\(UUID().uuidString)",
+    created: Int = Int(Date().timeIntervalSince1970)
+) -> String {
     var usage: [String: Any] = [
         "prompt_tokens": promptTokens,
         "completion_tokens": completionTokens,
@@ -5044,9 +5071,9 @@ func sseUsageChunk(modelId: String, promptTokens: Int, completionTokens: Int, to
         ]
     }
     let chunk: [String: Any] = [
-        "id": "chatcmpl-\(UUID().uuidString)",
+        "id": id,
         "object": "chat.completion.chunk",
-        "created": Int(Date().timeIntervalSince1970),
+        "created": created,
         "model": modelId,
         "choices": [] as [[String: Any]],
         "usage": usage
@@ -5055,11 +5082,18 @@ func sseUsageChunk(modelId: String, promptTokens: Int, completionTokens: Int, to
     return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
 }
 
-func sseToolCallChunk(modelId: String, index: Int, name: String, arguments: String) -> String {
+func sseToolCallChunk(
+    modelId: String,
+    index: Int,
+    name: String,
+    arguments: String,
+    id: String = "chatcmpl-\(UUID().uuidString)",
+    created: Int = Int(Date().timeIntervalSince1970)
+) -> String {
     let chunk: [String: Any] = [
-        "id": "chatcmpl-\(UUID().uuidString)",
+        "id": id,
         "object": "chat.completion.chunk",
-        "created": Int(Date().timeIntervalSince1970),
+        "created": created,
         "model": modelId,
         "choices": [[
             "index": 0,
@@ -5081,7 +5115,13 @@ func sseToolCallChunk(modelId: String, index: Int, name: String, arguments: Stri
     return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
 }
 
-func sseTextChunk(modelId: String, text: String, finishReason: String?) -> String {
+func sseTextChunk(
+    modelId: String,
+    text: String,
+    finishReason: String?,
+    id: String = "cmpl-\(UUID().uuidString)",
+    created: Int = Int(Date().timeIntervalSince1970)
+) -> String {
     var choiceObj: [String: Any] = [
         "index": 0,
         "text": text,
@@ -5090,9 +5130,9 @@ func sseTextChunk(modelId: String, text: String, finishReason: String?) -> Strin
         choiceObj["finish_reason"] = finishReason
     }
     let chunk: [String: Any] = [
-        "id": "cmpl-\(UUID().uuidString)",
+        "id": id,
         "object": "text_completion",
-        "created": Int(Date().timeIntervalSince1970),
+        "created": created,
         "model": modelId,
         "choices": [choiceObj]
     ]

@@ -113,7 +113,7 @@ pinned_snapshot() {
     if [ -d "$dir" ]; then
         echo "$dir"
     else
-        log "note: pinned revision ${revision:0:7} of $repo is not in the cache; using the floating id"
+        log "note: pinned revision ${revision:0:7} of $repo is not in the cache; using the floating id" >&2
         echo "$repo"
     fi
 }

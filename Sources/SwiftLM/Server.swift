@@ -2785,6 +2785,10 @@ func handleChatCompletion(
     let seed = samplingSeed(chatReq.seed)
     generateParams.seed = seed
     if let seed { MLXRandom.seed(seed) }
+    // Disable cross-dialect recovery: it treats unformatted mentions of other dialects'
+    // markers (e.g. `[TOOL_CALLS]` in prose) as incomplete tool calls and drops the rest
+    // of the message. Schema typing and declared-tool authorization still apply.
+    generateParams.toolCallPolicy = chatToolCallPolicy
     let params = generateParams
 
     // ── Parse messages with multipart content support (for VLM images) ──
@@ -2916,13 +2920,21 @@ func handleChatCompletion(
     // 32 tokens comfortably covers the trailing `<|im_start|>assistant\n<think>\n`
     // while keeping the decode negligible.
     var thinkingPreOpened = false
+    var preOpenedThinkingTag: String? = nil
     if enableThinking {
         let tail = await container.tokenizer.decode(tokenIds: Array(promptTokens.suffix(32)), skipSpecialTokens: false)
-        thinkingPreOpened = ThinkingStateTracker.opensUnclosedThinkingBlock(tail)
-        if thinkingPreOpened {
+        if let matchedTag = ThinkingStateTracker.unclosedThinkingTag(in: tail) {
+            thinkingPreOpened = true
+            preOpenedThinkingTag = matchedTag
             print("[SwiftLM] Chat template pre-opened the thinking block — parsing output as reasoning until the closing tag.")
         }
     }
+    let configuredReasoning = await container.configuration.reasoningConfig
+    let chatReasoning = chatReasoningParameter(
+        enableThinking: enableThinking,
+        configured: configuredReasoning,
+        preOpenedTag: preOpenedThinkingTag)
+    let decoderSplitsReasoning = chatReasoning != nil
 
     // llama-server style: announce prefill start
     print("srv  slot_launch: id 0 | prompt=\(promptTokenCount)t | thinking=\(enableThinking) | prefilling...")
@@ -2948,17 +2960,17 @@ func handleChatCompletion(
         // Convert DFlashEvent stream to Generation stream with proper streaming detokenizer
         let dflashTokenizer = await container.tokenizer
         let dflashConfiguration = await container.configuration
-        // The token handler the standard path uses (`generate` in mlx-swift-lm builds the
-        // same one): it turns the model's tool-call protocol into `.toolCall` events and
-        // honours the model's stop strings. Reasoning stays nil here as on the standard
-        // path, since this server splits `<think>` out of the text itself.
-        let dflashHandler = TextToolTokenLoopHandler(
+        // The token handler the standard path uses (`chatGenerateStream` builds the same
+        // one): it turns the model's tool-call protocol into `.toolCall` events, splits
+        // reasoning before `ToolCallProcessor` sees it when thinking is active (so stray
+        // backticks inside pre-opened `<think>` cannot shield a later tool call), and
+        // honours the model's stop strings.
+        let dflashHandler = makeChatTokenLoopHandler(
             tokenizer: dflashTokenizer,
-            stopStrings: dflashConfiguration.effectiveStopStrings,
-            format: dflashConfiguration.toolCallFormat ?? .json,
+            configuration: dflashConfiguration,
             tools: toolSpecs,
             toolCallPolicy: params.toolCallPolicy,
-            reasoning: nil)
+            reasoning: chatReasoning)
         // The end-of-sequence set the standard path stops on. Without it DFlash ran
         // to max_tokens past `<|im_end|>` (#224). The handler may add ids of its own,
         // as it does in the standard loop.
@@ -2985,10 +2997,10 @@ func handleChatCompletion(
 
     // ── Cache-aware generation (standard path) ──
     let (stream, onPrefillDone) = try await container.perform { context -> (AsyncStream<Generation>, (() async -> Void)?) in
-        // Thinking stays inline: this server splits `<think>…</think>` out of `.chunk` text itself
-        // (`ThinkingStateTracker`) and maps it to `reasoning_content`. The thinking budget above
-        // still reads the real config from the container.
-        let context = context.withInlineReasoning
+        // Keep `chatReasoning` explicit via `chatGenerateStream` (`generateLoopTask` +
+        // `TextToolTokenLoopHandler`) instead of `MLXLMCommon.generate`: prompt-cache
+        // paths slice `lmInput` down to the uncached suffix (often 1 token), where
+        // `generate`'s own tail check would miss a pre-opened `<think>` in the full prompt.
         let cache = try context.model.newCache(parameters: params)
 
         // ── TurboQuant: enable 3-bit KV compression on every KVCacheSimple layer ──
@@ -3097,10 +3109,10 @@ func handleChatCompletion(
                 text: lmInput.text, promptTokens: promptTokens, boundary: boundary,
                 imStartId: imStartId, model: context.model, cache: cache, parameters: params,
                 state: state, promptCache: promptCache)
-            stream = try MLXLMCommon.generate(
+            stream = try chatGenerateStream(
                 input: LMInput(text: sliceText(lmInput.text, from: boundary)),
                 cache: cache, state: state, parameters: params, context: context,
-                components: genComponents, tools: toolSpecs)
+                components: genComponents, tools: toolSpecs, reasoning: chatReasoning)
         } else if let boundary = rotatingBoundary {
             var start = await promptCache.restore(newTokens: promptTokens, into: cache) ?? 0
             if start >= promptLength {
@@ -3122,18 +3134,19 @@ func handleChatCompletion(
                 start = promptLength - 1
                 for layer in cache { layer.trim(1) }
             }
-            stream = try MLXLMCommon.generate(
+            stream = try chatGenerateStream(
                 input: LMInput(text: sliceText(lmInput.text, from: start)),
                 cache: cache, parameters: params, context: context, components: genComponents,
-                tools: toolSpecs)
+                tools: toolSpecs, reasoning: chatReasoning)
         } else if let draftRef = draftModelRef {
             // Speculative decoding path: draft model generates candidates, main model verifies.
             // Bypass prompt cache to avoid draft/main KV drift on partial-match restores.
             print("[SwiftLM] Using speculative decoding (\(numDraftTokens) draft tokens/round)")
             print("[SwiftLM] Draft model type: \(type(of: draftRef.model))")
-            stream = try MLXLMCommon.generate(
+            stream = try chatGenerateStream(
                 input: lmInput, cache: cache, parameters: params, context: context,
-                draftModel: draftRef.model, numDraftTokens: numDraftTokens, tools: toolSpecs
+                draftModel: draftRef.model, numDraftTokens: numDraftTokens,
+                tools: toolSpecs, reasoning: chatReasoning
             )
         } else if !skipPromptCache, let cachedCount = await promptCache.restore(newTokens: promptTokens, into: cache) {
             // Cache hit: KV state is pre-populated up to cachedCount tokens.
@@ -3149,29 +3162,31 @@ func handleChatCompletion(
             startIndex = try await snapshotPrompt(from: startIndex)
             let trimmedInput = LMInput(text: sliceText(lmInput.text, from: startIndex))
             if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
-                stream = try MLXLMCommon.generateMTP(
+                stream = try chatGenerateStream(
                     input: trimmedInput, cache: cache, parameters: params, context: mtpCtx,
-                    numMTPTokens: config.numMtpTokens, tools: toolSpecs
+                    mtp: true, numMTPTokens: config.numMtpTokens,
+                    tools: toolSpecs, reasoning: chatReasoning
                 )
             } else {
-                stream = try MLXLMCommon.generate(
+                stream = try chatGenerateStream(
                     input: trimmedInput, cache: cache, parameters: params, context: context,
-                    components: genComponents, tools: toolSpecs
+                    components: genComponents, tools: toolSpecs, reasoning: chatReasoning
                 )
             }
         } else {
             // Cache miss: process the full prompt.
             if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
-                stream = try MLXLMCommon.generateMTP(
+                stream = try chatGenerateStream(
                     input: lmInput, cache: cache, parameters: params, context: mtpCtx,
-                    numMTPTokens: config.numMtpTokens, tools: toolSpecs
+                    mtp: true, numMTPTokens: config.numMtpTokens,
+                    tools: toolSpecs, reasoning: chatReasoning
                 )
             } else {
                 let start = try await snapshotPrompt(from: 0)
-                stream = try MLXLMCommon.generate(
+                stream = try chatGenerateStream(
                     input: start == 0 ? lmInput : LMInput(text: sliceText(lmInput.text, from: start)),
                     cache: cache, parameters: params, context: context, components: genComponents,
-                    tools: toolSpecs
+                    tools: toolSpecs, reasoning: chatReasoning
                 )
             }
         }
@@ -3223,6 +3238,7 @@ func handleChatCompletion(
             startGeneration: startGeneration, modelId: modelId, stopSequences: stopSequences,
             includeUsage: includeUsage, promptTokenCount: promptTokenCount,
             enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
+            decoderSplitsReasoning: decoderSplitsReasoning,
             jsonMode: jsonMode, tokenEcho: config.tokenEcho,
             allowedToolCalls: chatReq.allowedToolCalls, slot: slot,
             stats: stats, genStart: genStart, prefillStart: prefillStart,
@@ -3234,18 +3250,171 @@ func handleChatCompletion(
         // non-streaming response writes nothing until the end. The generation then ran
         // to max_tokens for nobody and held the slot the whole time (and with the
         // default --parallel 1, every later request behind it).
-        return try await cancellingOnClientDisconnect(channel) { [enableThinking, thinkingPreOpened] in
+        return try await cancellingOnClientDisconnect(channel) { [enableThinking, thinkingPreOpened, decoderSplitsReasoning] in
             let (stream, onPrefillDone) = try await startGeneration()
             return try await handleChatNonStreaming(
                 stream: stream, modelId: modelId, stopSequences: stopSequences,
                 promptTokenCount: promptTokenCount, enableThinking: enableThinking,
-                thinkingPreOpened: thinkingPreOpened, jsonMode: jsonMode, tokenEcho: config.tokenEcho,
+                thinkingPreOpened: thinkingPreOpened,
+                decoderSplitsReasoning: decoderSplitsReasoning,
+                jsonMode: jsonMode, tokenEcho: config.tokenEcho,
                 allowedToolCalls: chatReq.allowedToolCalls,
                 slot: slot, stats: stats, genStart: genStart, prefillStart: prefillStart,
                 onPrefillDone: onPrefillDone
             )
         }
     }
+}
+
+/// Policy applied to every `/v1/chat/completions` generation path (standard, cache,
+/// speculative, MTP, and DFlash). Keeps native schema-typed parsing and declared-tool
+/// authorization while disabling cross-dialect recovery so unformatted prose mentions of
+/// another dialect's marker (such as `[TOOL_CALLS]`) are not dropped as incomplete calls.
+let chatToolCallPolicy = ToolCallPolicy(recovery: .disabled)
+
+/// Builds the `TextToolTokenLoopHandler` shared by DFlash and `chatGenerateStream`.
+func makeChatTokenLoopHandler(
+    tokenizer: any MLXLMCommon.Tokenizer,
+    configuration: ModelConfiguration,
+    tools: [[String: any Sendable]]?,
+    toolCallPolicy: ToolCallPolicy = chatToolCallPolicy,
+    reasoning: (config: ReasoningConfig, primedInside: Bool)? = nil
+) -> TextToolTokenLoopHandler {
+    TextToolTokenLoopHandler(
+        tokenizer: tokenizer,
+        stopStrings: configuration.effectiveStopStrings,
+        format: configuration.toolCallFormat ?? .json,
+        tools: tools,
+        toolCallPolicy: toolCallPolicy,
+        reasoning: reasoning
+    )
+}
+
+/// Resolves the reasoning protocol passed to `TextToolTokenLoopHandler` for chat completions.
+///
+/// Running `ReasoningEventEmitter` inside the token decoder keeps reasoning spans — including
+/// template-pre-opened `<think>` blocks — out of `ToolCallProcessor` / `TextToolCallRecoveryScanner`,
+/// so stray backticks or unclosed code fences inside thinking cannot swallow a subsequent tool call.
+/// `primedInside` comes from the full rendered prompt rather than any prompt-cache-sliced suffix.
+func chatReasoningParameter(
+    enableThinking: Bool,
+    configured: ReasoningConfig?,
+    preOpenedTag: String?
+) -> (config: ReasoningConfig, primedInside: Bool)? {
+    guard enableThinking else { return nil }
+    if let preOpenedTag {
+        if let configured, preOpenedTag.hasPrefix(configured.startDelimiter) {
+            return (config: configured, primedInside: true)
+        }
+        return (config: inferredReasoningConfig(for: preOpenedTag), primedInside: true)
+    }
+    guard let configured else { return nil }
+    return (config: configured, primedInside: false)
+}
+
+private func inferredReasoningConfig(for openTag: String) -> ReasoningConfig {
+    switch openTag {
+    case "<thinking>":
+        return ReasoningConfig(
+            startDelimiter: "<thinking>", endDelimiter: "</thinking>",
+            promptStrategy: .alwaysOn)
+    case "<|channel>thought\n", "<|channel>thought":
+        return .gemma4
+    default:
+        return ReasoningConfig(
+            startDelimiter: "<think>", endDelimiter: "</think>",
+            promptStrategy: .alwaysOn)
+    }
+}
+
+/// Builds a `Generation` stream for chat completions using the same `TextToolTokenLoopHandler`
+/// configuration across standard, block-diffusion, speculative-draft, and MTP paths, carrying
+/// the caller-resolved `reasoning` state across prompt-cache slices.
+func chatGenerateStream(
+    input: LMInput,
+    cache: [KVCache]? = nil,
+    state: LMOutput.State? = nil,
+    parameters: GenerateParameters,
+    context: ModelContext,
+    components: GenerationComponents = .init(),
+    draftModel: (any LanguageModel)? = nil,
+    numDraftTokens: Int = 2,
+    mtp: Bool = false,
+    numMTPTokens: Int = 1,
+    tools: [[String: any Sendable]]? = nil,
+    reasoning: (config: ReasoningConfig, primedInside: Bool)? = nil
+) throws -> AsyncStream<Generation> {
+    let iterator: any TokenIteratorProtocol
+    if let draftModel {
+        if context.model.capabilities.contains(.blockDiffusion)
+            || draftModel.capabilities.contains(.blockDiffusion)
+        {
+            throw GenerateError.unsupportedSpeculativeDecoding(
+                String(describing: type(of: context.model)))
+        }
+        if let mtpModel = draftModel as? DualModelMTP {
+            mtpModel.mainModelRef = context.model as? any BaseLanguageModel
+            iterator = try MTPTokenIterator(
+                input: input,
+                model: mtpModel,
+                cache: cache,
+                parameters: parameters,
+                numMTPTokens: numDraftTokens
+            )
+        } else {
+            iterator = try SpeculativeTokenIterator(
+                input: input,
+                mainModel: context.model,
+                draftModel: draftModel,
+                mainCache: cache,
+                draftCache: nil,
+                mainState: state,
+                parameters: parameters,
+                numDraftTokens: numDraftTokens,
+                components: components
+            )
+        }
+    } else if mtp, let mtpModel = context.model as? (any MTPLanguageModel) {
+        iterator = try MTPTokenIterator(
+            input: input,
+            model: mtpModel,
+            cache: cache,
+            parameters: parameters,
+            numMTPTokens: numMTPTokens
+        )
+    } else if let diffusionModel = context.model as? (any BlockDiffusionLanguageModel) {
+        iterator = try BlockDiffusionTokenIterator(
+            input: input,
+            model: diffusionModel,
+            cache: cache,
+            parameters: parameters,
+            components: components
+        )
+    } else {
+        iterator = try TokenIterator(
+            input: input,
+            model: context.model,
+            cache: cache,
+            state: state,
+            parameters: parameters,
+            components: components
+        )
+    }
+    let handler = makeChatTokenLoopHandler(
+        tokenizer: context.tokenizer,
+        configuration: context.configuration,
+        tools: tools,
+        toolCallPolicy: parameters.toolCallPolicy,
+        reasoning: reasoning
+    )
+    let (stream, _) = generateLoopTask(
+        promptTokenCount: input.text.tokens.size,
+        modelConfiguration: context.configuration,
+        tokenizer: context.tokenizer,
+        iterator: iterator,
+        handler: handler
+    )
+    return stream
 }
 
 // ── Thinking State Tracker ────────────────────────────────────────────────────
@@ -3277,7 +3446,7 @@ struct ThinkingStateTracker {
     /// enable_thinking is true (and `<think>\n\n</think>\n\n` when it is false), so
     /// the opening tag never appears in the model's own output. Comparing the last
     /// opening tag against the last closing tag distinguishes the two cases.
-    static func opensUnclosedThinkingBlock(_ prompt: String) -> Bool {
+    static func unclosedThinkingTag(in prompt: String) -> String? {
         func lastRange(of tags: [String]) -> Range<String.Index>? {
             // Latest start wins; on a tie the longest tag wins, so `<thinking>` is
             // never resolved as `<think>` + "ing>" regardless of openTags order.
@@ -3288,16 +3457,21 @@ struct ThinkingStateTracker {
                         : a.lowerBound < b.lowerBound
                 }
         }
-        guard let lastOpen = lastRange(of: openTags) else { return false }
+        guard let lastOpen = lastRange(of: openTags) else { return nil }
         if let lastClose = lastRange(of: closeTags), lastClose.lowerBound > lastOpen.lowerBound {
-            return false
+            return nil
         }
         // The tag must be the last thing in the prompt. A template that pre-opens always
         // ends `…<|im_start|>assistant\n<think>\n`, whereas a `<think>` mentioned in the
         // conversation itself is followed by more text — and treating that as pre-opened
         // would route the model's entire answer into reasoning_content, leaving content
         // empty (e.g. a user asking "explain the <think> tag").
-        return prompt[lastOpen.upperBound...].allSatisfy { $0.isWhitespace }
+        guard prompt[lastOpen.upperBound...].allSatisfy({ $0.isWhitespace }) else { return nil }
+        return String(prompt[lastOpen])
+    }
+
+    static func opensUnclosedThinkingBlock(_ prompt: String) -> Bool {
+        unclosedThinkingTag(in: prompt) != nil
     }
 
     /// Feed the next text fragment. Returns (reasoningContent, responseContent)
@@ -3580,6 +3754,7 @@ func handleChatStreaming(
     promptTokenCount: Int,
     enableThinking: Bool = false,
     thinkingPreOpened: Bool = false,
+    decoderSplitsReasoning: Bool = false,
     jsonMode: Bool = false,
     tokenEcho: Bool = true,
     allowedToolCalls: Set<String>? = nil,
@@ -3638,9 +3813,11 @@ func handleChatStreaming(
         var toolCallIndex = 0
         var completionTokenCount = 0
         var fullText = ""
+        var fullReasoningText = ""
         var stopped = false
         var firstToken = true
-        var tracker = ThinkingStateTracker(startInThinking: enableThinking && thinkingPreOpened)
+        let splitThinkingFromChunks = enableThinking && !decoderSplitsReasoning
+        var tracker = ThinkingStateTracker(startInThinking: splitThinkingFromChunks && thinkingPreOpened)
         // Raw characters handed to the thinking tracker — not necessarily characters on
         // the wire, since the tracker may still be holding a partial tag — plus the tail
         // withheld because it could still open a stop sequence. Counting consumption
@@ -3650,10 +3827,13 @@ func handleChatStreaming(
         // arriving in a later chunk merges with the previous one.
         var emittedTextCount = 0
         var heldStopTail = ""
+        var emittedReasoningCount = 0
+        var heldReasoningStopTail = ""
         let stopWindow = stopScanWindow(stopSequences)
         // Characters appended since the last stop scan. Usually one chunk, but JSON-mode
         // buffering skips the scan for its first chunks, so they must be covered later.
         var unscannedStopChars = 0
+        var unscannedReasoningStopChars = 0
         // Unconditional cleanup: guarantees heartbeat is cancelled and the
         // generation slot is returned on ALL exit paths (normal completion,
         // startGeneration failure, client disconnect, or task cancellation).
@@ -3693,7 +3873,7 @@ func handleChatStreaming(
                                     id: streamId, created: streamCreated))
             }
             // Drain anything still held for a partial tag that never completed.
-            if enableThinking {
+            if splitThinkingFromChunks {
                 let (r, c) = tracker.flush()
                 if !r.isEmpty || !c.isEmpty {
                     cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
@@ -3753,7 +3933,7 @@ func handleChatStreaming(
                 }
             }
             emittedTextCount = surviving.count
-            let (rText, cText) = enableThinking ? tracker.process(surviving) : ("", surviving)
+            let (rText, cText) = splitThinkingFromChunks ? tracker.process(surviving) : ("", surviving)
             if !rText.isEmpty || !cText.isEmpty {
                 cont.yield(sseChunk(
                     modelId: modelId,
@@ -3764,13 +3944,29 @@ func handleChatStreaming(
                 ))
             }
         }
+        func flushPendingReasoning() {
+            if !heldReasoningStopTail.isEmpty {
+                cont.yield(sseChunk(
+                    modelId: modelId,
+                    reasoningContent: heldReasoningStopTail,
+                    content: nil,
+                    finishReason: nil,
+                    id: streamId, created: streamCreated
+                ))
+                heldReasoningStopTail = ""
+            }
+            fullReasoningText = ""
+            emittedReasoningCount = 0
+            unscannedReasoningStopChars = 0
+        }
         // Drains any buffered JSON prefix, withheld stop-sequence tail, and partial
         // thinking tag so pending text is emitted in wire order before a tool call
         // or before closing the stream.
         func flushPendingText() {
+            flushPendingReasoning()
             flushJSONBuffer()
             if !heldStopTail.isEmpty {
-                let (r, c) = enableThinking
+                let (r, c) = splitThinkingFromChunks
                     ? tracker.process(heldStopTail) : ("", heldStopTail)
                 heldStopTail = ""
                 if !r.isEmpty || !c.isEmpty {
@@ -3779,7 +3975,7 @@ func handleChatStreaming(
                                         id: streamId, created: streamCreated))
                 }
             }
-            if enableThinking {
+            if splitThinkingFromChunks {
                 let (r, c) = tracker.flush()
                 if !r.isEmpty || !c.isEmpty {
                     cont.yield(sseChunk(modelId: modelId,
@@ -3794,7 +3990,78 @@ func handleChatStreaming(
         generationLoop: for await generation in stream {
             if stopped { break }
             switch generation {
+            case .reasoning(let text):
+                guard enableThinking, !text.isEmpty else { break }
+                completionTokenCount += 1
+                if completionTokenCount % 8 == 0 {
+                    try? await Task.sleep(for: .microseconds(50))
+                }
+                if firstToken {
+                    heartbeatTask?.cancel()
+                    heartbeatTask = nil
+                    activePrefillProgressHook = nil
+                    await prefillState.finish()
+                    let prefillDur = Date().timeIntervalSince(prefillStart)
+                    let prefillTokPerSec = prefillDur > 0 ? Double(promptTokenCount) / prefillDur : 0
+                    let memSnap = MemoryUtils.snapshot()
+                    print("srv  slot update: id 0 | prefill done | n_tokens=\(promptTokenCount), t=\(String(format: "%.2f", prefillDur))s, \(String(format: "%.1f", prefillTokPerSec))t/s | OS_RAM=\(String(format: "%.1f", memSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", memSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", memSnap.gpu))GB")
+                    print("srv  generate: id 0 | ", terminator: "")
+                    firstToken = false
+                }
+                if tokenEcho {
+                    print(text, terminator: "")
+                    fflush(stdout)
+                }
+                if !heldStopTail.isEmpty || (jsonBuffering && !jsonBuffer.isEmpty) {
+                    flushJSONBuffer()
+                    if !heldStopTail.isEmpty {
+                        let (r, c) = splitThinkingFromChunks
+                            ? tracker.process(heldStopTail) : ("", heldStopTail)
+                        heldStopTail = ""
+                        if !r.isEmpty || !c.isEmpty {
+                            cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
+                                                content: c.isEmpty ? nil : c, finishReason: nil,
+                                                id: streamId, created: streamCreated))
+                        }
+                    }
+                    fullText = ""
+                    emittedTextCount = 0
+                    unscannedStopChars = 0
+                }
+                fullReasoningText += text
+                unscannedReasoningStopChars += text.count
+                let stopHit = checkStopSequences(
+                    fullReasoningText, stopSequences: stopSequences,
+                    lookback: stopWindow + unscannedReasoningStopChars)
+                unscannedReasoningStopChars = 0
+                let survivingReasoning: String
+                if let (trimmedFull, _) = stopHit {
+                    survivingReasoning = String(trimmedFull.dropFirst(min(emittedReasoningCount, trimmedFull.count)))
+                    heldReasoningStopTail = ""
+                } else {
+                    let candidate = heldReasoningStopTail + text
+                    let holdLength = pendingStopPrefixLength(candidate, stopSequences: stopSequences)
+                    survivingReasoning = String(candidate.dropLast(holdLength))
+                    heldReasoningStopTail = String(candidate.suffix(holdLength))
+                }
+                emittedReasoningCount += survivingReasoning.count
+                if stopHit != nil {
+                    emitStopAndFinish(reasoningText: survivingReasoning, contentText: "")
+                    break generationLoop
+                } else if !survivingReasoning.isEmpty {
+                    cont.yield(sseChunk(
+                        modelId: modelId,
+                        reasoningContent: survivingReasoning,
+                        content: nil,
+                        finishReason: nil,
+                        id: streamId, created: streamCreated
+                    ))
+                }
+
             case .chunk(let text, _):
+                if !heldReasoningStopTail.isEmpty || !fullReasoningText.isEmpty {
+                    flushPendingReasoning()
+                }
                 completionTokenCount += 1
                 fullText += text
                 unscannedStopChars += text.count
@@ -3873,7 +4140,7 @@ func handleChatStreaming(
                 emittedTextCount += survivingText.count
 
                 // ── Route text through thinking state machine ──
-                let (reasoningText, contentText) = enableThinking
+                let (reasoningText, contentText) = splitThinkingFromChunks
                     ? tracker.process(survivingText)
                     : ("", survivingText)
 
@@ -3995,8 +4262,7 @@ func handleChatStreaming(
                     }
                 }
             default:
-                // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
-                // upstream sync) are ignored: SwiftLM still splits `<think>` out of `.chunk` text itself.
+                // Steering events are unused by the HTTP server.
                 break
             }
         }
@@ -4032,6 +4298,7 @@ func handleChatNonStreaming(
     promptTokenCount: Int,
     enableThinking: Bool = false,
     thinkingPreOpened: Bool = false,
+    decoderSplitsReasoning: Bool = false,
     jsonMode: Bool = false,
     tokenEcho: Bool = true,
     allowedToolCalls: Set<String>? = nil,
@@ -4042,6 +4309,7 @@ func handleChatNonStreaming(
     onPrefillDone: (() async -> Void)? = nil
 ) async throws -> Response {
     var fullText = ""
+    var fullReasoningText = ""
     var completionTokenCount = 0
     var collectedToolCalls: [ToolCallResponse] = []
     var tcIndex = 0
@@ -4050,6 +4318,30 @@ func handleChatNonStreaming(
     let stopWindow = stopScanWindow(stopSequences)
     generationLoop: for await generation in stream {
         switch generation {
+        case .reasoning(let text):
+            guard enableThinking, !text.isEmpty else { break }
+            fullReasoningText += text
+            completionTokenCount += 1
+            if !stopSequences.isEmpty,
+               checkStopSequences(fullReasoningText, stopSequences: stopSequences, lookback: stopWindow + text.count) != nil
+            {
+                break generationLoop
+            }
+            if completionTokenCount % 8 == 0 {
+                try? await Task.sleep(for: .microseconds(50))
+            }
+            if firstToken {
+                let prefillDur = Date().timeIntervalSince(prefillStart)
+                let prefillTokPerSec = prefillDur > 0 ? Double(promptTokenCount) / prefillDur : 0
+                let memSnap = MemoryUtils.snapshot()
+                print("srv  slot update: id 0 | prefill done | n_tokens=\(promptTokenCount), t=\(String(format: "%.2f", prefillDur))s, \(String(format: "%.1f", prefillTokPerSec))t/s | OS_RAM=\(String(format: "%.1f", memSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", memSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", memSnap.gpu))GB")
+                print("srv  generate: id 0 | ", terminator: "")
+                firstToken = false
+            }
+            if tokenEcho {
+                print(text, terminator: "")
+                fflush(stdout)
+            }
         case .chunk(let text, _):
             fullText += text
             completionTokenCount += 1
@@ -4101,8 +4393,7 @@ func handleChatNonStreaming(
             generationStopReason = info.stopReason
             completionTokenCount = info.generationTokenCount  // real count; see handleChatStreaming
         default:
-            // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
-            // upstream sync) are ignored: SwiftLM still splits `<think>` out of `.chunk` text itself.
+            // Steering events are unused by the HTTP server.
             break
         }
     }
@@ -4121,6 +4412,10 @@ func handleChatNonStreaming(
     default:
         finishReason = "stop"
     }
+    if let (trimmedReasoning, _) = checkStopSequences(fullReasoningText, stopSequences: stopSequences) {
+        fullReasoningText = trimmedReasoning
+        finishReason = "stop"
+    }
     if let (trimmedText, _) = checkStopSequences(fullText, stopSequences: stopSequences) {
         fullText = trimmedText
         finishReason = "stop"
@@ -4130,13 +4425,18 @@ func handleChatNonStreaming(
     var reasoningContent: String? = nil
     var responseContent = fullText
     if enableThinking {
-        print("srv debug: pre-extract fullText=\(fullText.prefix(40).debugDescription)")
-        let (extracted, remaining) = extractThinkingBlock(from: fullText, alreadyOpen: thinkingPreOpened)
-        print("srv debug: extracted=\(extracted != nil ? "true" : "false"), remaining_len=\(remaining.count)")
-        // `remaining` is already `fullText` when no tag was found, and it drops the closing
-        // tag when the reasoning was empty (`</think>` first, e.g. a zero thinking budget).
-        reasoningContent = extracted
-        responseContent = remaining
+        if decoderSplitsReasoning || !fullReasoningText.isEmpty {
+            reasoningContent = fullReasoningText.isEmpty ? nil : fullReasoningText
+            responseContent = fullText
+        } else {
+            print("srv debug: pre-extract fullText=\(fullText.prefix(40).debugDescription)")
+            let (extracted, remaining) = extractThinkingBlock(from: fullText, alreadyOpen: thinkingPreOpened)
+            print("srv debug: extracted=\(extracted != nil ? "true" : "false"), remaining_len=\(remaining.count)")
+            // `remaining` is already `fullText` when no tag was found, and it drops the closing
+            // tag when the reasoning was empty (`</think>` first, e.g. a zero thinking budget).
+            reasoningContent = extracted
+            responseContent = remaining
+        }
     }
 
     // ── JSON mode cleanup ──

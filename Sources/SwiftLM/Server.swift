@@ -1180,7 +1180,8 @@ struct MLXServer: AsyncParsableCommand {
         let numDraftTokensConfig = self.numDraftTokens
         if let draftModelPath = self.draftModel, !self.dflash {
             print("[SwiftLM] Loading draft model for speculative decoding: \(draftModelPath)")
-            var draftConfig = resolveModelConfiguration(for: draftModelPath)
+            var draftConfig = resolveModelConfiguration(
+                for: draftModelPath, validatedDirectory: validatedLoadableDirectory(for:))
             if case .directory(let localDirectory) = draftConfig.id,
                !ModelStorage.isLocalDirectoryPath(draftModelPath)
             {
@@ -1823,6 +1824,13 @@ func resolveModelConfiguration(
     return ModelConfiguration(id: modelId)
 }
 
+/// A validated cache copy that a directory load can use as is. `ModelStorage` doesn't
+/// require `tokenizer.json`, and a directory load doesn't download what is missing.
+func validatedLoadableDirectory(for modelId: String) -> URL? {
+    ModelStorage.validatedContentDirectory(for: modelId)
+        .flatMap { hasModelConfigAndTokenizer(in: $0) ? $0 : nil }
+}
+
 /// Exact on-disk weight footprint (in bytes) of the configured draft model, or 0 when
 /// no draft model is configured or its files are not present locally.
 func resolveDraftFootprintBytes(
@@ -1876,12 +1884,14 @@ private func defaultModelCacheRoots() -> [URL] {
     return unique
 }
 
-private func resolveModelDirectory(
+/// Every directory under `root` that has a `config.json` for `modelId`, best first.
+private func modelDirectoryCandidates(
     modelId: String,
     components: [String],
     inCacheRoot root: URL
-) -> URL? {
+) -> [URL] {
     let fm = FileManager.default
+    var found: [URL] = []
 
     // 1. Swift Hub materialized layout: <root>/models/<org>/<name>
     if components.count >= 2 {
@@ -1889,7 +1899,7 @@ private func resolveModelDirectory(
             $0.appendingPathComponent($1, isDirectory: true)
         }
         if hasModelConfig(in: materialized) {
-            return materialized
+            found.append(materialized)
         }
     }
 
@@ -1898,6 +1908,9 @@ private func resolveModelDirectory(
     let snapshotsDir = hubDir.appendingPathComponent("snapshots", isDirectory: true)
 
     // Prefer refs/main so pinned or rolled-back revisions win over newer snapshot mtimes.
+    // A pinned revision with some weights is a partial copy of that revision: another
+    // revision of the repo must not stand in for it.
+    var pinnedHasWeights = false
     let refsMain = hubDir.appendingPathComponent("refs/main")
     if let hash = try? String(contentsOf: refsMain, encoding: .utf8)
         .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1905,16 +1918,17 @@ private func resolveModelDirectory(
     {
         let refSnapshot = snapshotsDir.appendingPathComponent(hash, isDirectory: true)
         if hasModelConfig(in: refSnapshot) {
-            return refSnapshot
+            found.append(refSnapshot)
+            pinnedHasWeights = !loadedWeightNames(in: refSnapshot).isEmpty
         }
     }
 
     let mainSnapshot = snapshotsDir.appendingPathComponent("main", isDirectory: true)
-    if hasModelConfig(in: mainSnapshot) {
-        return mainSnapshot
+    if !pinnedHasWeights, hasModelConfig(in: mainSnapshot) {
+        found.append(mainSnapshot)
     }
 
-    if let snapshots = try? fm.contentsOfDirectory(
+    if !pinnedHasWeights, let snapshots = try? fm.contentsOfDirectory(
         at: snapshotsDir, includingPropertiesForKeys: [.isDirectoryKey])
     {
         let sorted = snapshots
@@ -1924,14 +1938,12 @@ private func resolveModelDirectory(
                 let bDate = (try? fm.attributesOfItem(atPath: b.path)[.modificationDate] as? Date) ?? .distantPast
                 return aDate > bDate
             }
-        if let valid = sorted.first(where: { hasModelConfig(in: $0) }) {
-            return valid
-        }
+        found += sorted.filter { hasModelConfig(in: $0) }
     }
 
     // Hand-copied models--<org>--<name>/ directory with files directly inside (issue #110).
     if hasModelConfig(in: hubDir) {
-        return hubDir
+        found.append(hubDir)
     }
 
     // 3. Hand-copied plain layout: <root>/<org>/<name> or <root>/<name> (issue #110),
@@ -1940,11 +1952,11 @@ private func resolveModelDirectory(
     if !(isWrapper && components.count < 3) {
         let plain = components.reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }
         if hasModelConfig(in: plain) {
-            return plain
+            found.append(plain)
         }
     }
 
-    return nil
+    return found
 }
 
 /// Resolve a model ID to its local directory (if already downloaded).
@@ -1981,13 +1993,17 @@ func resolveModelDirectory(
 
     // 3. Scan cache roots in priority order across all supported layouts.
     let roots = searchRoots ?? defaultModelCacheRoots()
+    // A copy with its weights wins; a config-only one (an interrupted or removed
+    // download) is returned only when nothing better exists.
+    var configOnly: URL?
     for root in roots {
-        if let found = resolveModelDirectory(modelId: modelId, components: rawComponents, inCacheRoot: root) {
-            return found
+        for found in modelDirectoryCandidates(modelId: modelId, components: rawComponents, inCacheRoot: root) {
+            if localWeightState(in: found) != .incomplete { return found }
+            if configOnly == nil { configOnly = found }
         }
     }
 
-    return nil
+    return configOnly
 }
 
 // ── Server Stats Tracker ───────────────────────────────────────────────────────

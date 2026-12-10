@@ -540,36 +540,28 @@ enum ModelProfiler {
         }
     }
 
-    /// Sum the sizes of all top-level weight files (.safetensors, .bin, .gguf) in the directory.
-    /// Handles HuggingFace Hub's symlink-to-blobs structure and ignores dangling symlinks or
-    /// directories whose name happens to end in a weight extension.
+    /// Bytes of the weights the loader would read from `directory`, following HuggingFace
+    /// Hub symlinks. Other formats of the same weights (`consolidated.safetensors` beside
+    /// shards, `.bin` beside `.safetensors`) are not counted. A partial copy returns 0, so
+    /// `plan()` estimates from the config instead of from a fraction of the weights.
     static func measureWeightFiles(directory: URL) -> Int {
         let fm = FileManager.default
-        var totalSize = 0
-
-        // Look for .safetensors, .bin, or .gguf files
-        if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsSubdirectoryDescendants]) {
-            for case let fileURL as URL in enumerator {
-                let name = fileURL.lastPathComponent
-                if name.hasSuffix(".safetensors") || name.hasSuffix(".bin") || name.hasSuffix(".gguf") {
-                    // Resolve symlinks (HF Hub stores weights as symlinks to blobs/)
-                    let resolvedURL = fileURL.resolvingSymlinksInPath()
-                    if let attrs = try? fm.attributesOfItem(atPath: resolvedURL.path),
-                       (attrs[.type] as? FileAttributeType) == .typeRegular,
-                       let size = attrs[.size] as? Int {
-                        totalSize += size
-                    }
-                }
-            }
-        }
-
-        // If no weight files found, estimate from config
-        if totalSize == 0 {
-            // Will use estimated params for weight size calculation upstream
+        var names = loadedWeightNames(in: directory)
+        if names.isEmpty {
+            names = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
+                .filter { $0.hasSuffix(".bin") || $0.hasSuffix(".gguf") }
+        } else if localWeightState(in: directory) == .incomplete,
+                  !isMissingOnlyNestedFiles(in: directory) {
             return 0
         }
-
-        return totalSize
+        return names.reduce(0) { total, name in
+            let url = directory.appendingPathComponent(name).resolvingSymlinksInPath()
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  (attrs[.type] as? FileAttributeType) == .typeRegular,
+                  let size = attrs[.size] as? Int
+            else { return total }
+            return total + size
+        }
     }
 
     // MARK: System Profile

@@ -93,11 +93,7 @@ func localWeightState(in directory: URL) -> LocalWeights {
         // in a subdirectory (optiq/optiq_vision.safetensors) is really missing.
         if missing.contains(where: { $0.contains("/") }) { return .incomplete }
     }
-    let top = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-        .filter { $0.hasSuffix(".safetensors") }
-    let chosen = ["model", "weight"]
-        .map { prefix in top.filter { $0.hasPrefix(prefix) } }
-        .first { !$0.isEmpty } ?? top
+    let chosen = conventionalWeightNames(in: directory)
     guard !chosen.isEmpty else { return .incomplete }
 
     // `stem-00002-of-00004.safetensors`: every shard 1...4 must be there.
@@ -116,7 +112,39 @@ func localWeightState(in directory: URL) -> LocalWeights {
     if chosen == ["model.safetensors"] {
         return isPresentFile("model.safetensors", in: directory) ? .complete : .incomplete
     }
+    // Some indexed files here and others not: a partial copy, whatever their names.
+    if indexed.contains(where: { isPresentFile($0, in: directory) }),
+        !indexed.allSatisfy({ isPresentFile($0, in: directory) })
+    {
+        return .incomplete
+    }
     return .unverified
+}
+
+/// Whether the index's only missing files are in subdirectories, so the top-level
+/// weights the loader falls back to are all there.
+func isMissingOnlyNestedFiles(in directory: URL) -> Bool {
+    let missing = indexedWeightFiles(in: directory).filter { !isPresentFile($0, in: directory) }
+    return !missing.isEmpty && missing.allSatisfy { $0.contains("/") }
+}
+
+/// Top-level `model*`, else `weight*`, else every `*.safetensors`.
+private func conventionalWeightNames(in directory: URL) -> [String] {
+    let top = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+        .filter { $0.hasSuffix(".safetensors") }
+    return ["model", "weight"]
+        .map { prefix in top.filter { $0.hasPrefix(prefix) } }
+        .first { !$0.isEmpty } ?? top
+}
+
+/// The safetensors files the loader reads: the index when every file it names exists,
+/// otherwise the conventional names. Mirrors `safetensorWeightURLs`.
+func loadedWeightNames(in directory: URL) -> [String] {
+    let indexed = indexedWeightFiles(in: directory)
+    if !indexed.isEmpty, indexed.allSatisfy({ isPresentFile($0, in: directory) }) {
+        return indexed.sorted()
+    }
+    return conventionalWeightNames(in: directory)
 }
 
 /// The files `model.safetensors.index.json` in `directory` names, if any.
@@ -167,9 +195,13 @@ func resolveStreamingDirectory(
     let localRepo = hub.localRepoLocation(Hub.Repo(id: modelId))
     // Present while a download into localRepo is unfinished; that copy isn't trusted.
     let inProgress = localRepo.appendingPathComponent(".swiftlm-download-in-progress")
+    // `==` on URLs is false for a trailing slash alone.
+    func isLocalRepo(_ url: URL) -> Bool {
+        url.resolvingSymlinksInPath().path == localRepo.resolvingSymlinksInPath().path
+    }
     let copies = [candidate, localRepo].compactMap { $0 }.filter {
         fm.fileExists(atPath: $0.path)
-            && !($0 == localRepo && fm.fileExists(atPath: inProgress.path))
+            && !(isLocalRepo($0) && fm.fileExists(atPath: inProgress.path))
     }
     let usable = copies.filter(hasModelConfigAndTokenizer)
     if let dir = usable.first(where: { localWeightState(in: $0) == .complete }) {
@@ -204,7 +236,7 @@ func resolveStreamingDirectory(
         return (dir, false)
     }
     for dir in allCopies where fm.fileExists(atPath: dir.path) {
-        let reason = dir == localRepo && fm.fileExists(atPath: inProgress.path)
+        let reason = isLocalRepo(dir) && fm.fileExists(atPath: inProgress.path)
             ? "its download didn't finish" : "it is missing files"
         print("[SwiftLM] \(dir.path) can't be used as is (\(reason)).")
     }

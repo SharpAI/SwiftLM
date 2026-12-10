@@ -207,7 +207,9 @@ final class TextCompletionStreamingTests: XCTestCase {
                 .chunk("alpha", tokenId: 1),
                 .chunk("<|en", tokenId: 2),
                 .chunk("d|>tail", tokenId: 3),
-                info(stopReason: .stop, tokens: 3, promptTokens: 8),
+                // Distinct info token count so the test proves the stop-sequence path uses
+                // completionTokenCount (3 chunks) rather than info.generationTokenCount (9).
+                info(stopReason: .stop, tokens: 9, promptTokens: 8),
             ],
             stop: ["<|end|>"],
             promptTokens: 8,
@@ -228,7 +230,8 @@ final class TextCompletionStreamingTests: XCTestCase {
         XCTAssertEqual((usageFrame["choices"] as? [Any])?.count, 0)
         let usage = try XCTUnwrap(usageFrame["usage"] as? [String: Any])
         XCTAssertEqual(usage["prompt_tokens"] as? Int, 8)
-        XCTAssertEqual(usage["completion_tokens"] as? Int, 3)
+        XCTAssertEqual(usage["completion_tokens"] as? Int, 3,
+                       "stop-sequence usage must report chunk count (3), not info.generationTokenCount (9)")
         XCTAssertEqual(usage["total_tokens"] as? Int, 11)
     }
 
@@ -259,5 +262,32 @@ final class TextCompletionStreamingTests: XCTestCase {
         XCTAssertFalse(raw.contains("leaked"), "trailing chunk after .info must not be emitted")
         let snap = await stats.snapshot()
         XCTAssertEqual(snap.tokensGenerated, 1, "trailing chunk after .info must not inflate token stats")
+    }
+
+    func testTextStreamingErrorPathOmitsUsageChunk() async throws {
+        let semaphore = AsyncSemaphore(limit: 1)
+        await semaphore.wait()
+        let stats = ServerStats()
+        await stats.requestStarted()
+        let slot = GenerationSlot(semaphore: semaphore, stats: stats)
+
+        let response = handleTextStreaming(
+            startGeneration: { throw SyntheticError() },
+            modelId: "test-model",
+            stopSequences: [],
+            promptTokenCount: 5,
+            includeUsage: true,
+            slot: slot,
+            stats: stats,
+            genStart: Date(),
+            emitPrefillProgress: false
+        )
+        let raw = try await collectSSE(from: response)
+        XCTAssertTrue(raw.hasSuffix("data: [DONE]\r\n\r\n"))
+        let frames = try parseDataFrames(raw)
+        XCTAssertEqual(frames.count, 1, "error path must emit only the error frame and no usage chunk")
+        XCTAssertNotNil(frames[0]["error"])
+        XCTAssertTrue(frames.allSatisfy { $0["usage"] == nil },
+                      "error path must not emit a usage chunk even when includeUsage is true")
     }
 }

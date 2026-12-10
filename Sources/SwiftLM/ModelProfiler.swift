@@ -298,8 +298,11 @@ enum ModelProfiler {
         let modelType = config.modelType ?? "unknown"
         let isMoE = numExperts.map { $0 > 1 } ?? modelTypeImpliesMoE(modelType)
 
-        // Measure weight file sizes on disk (only for MoE to avoid slow walks on dense models)
-        let weightSize = isMoE ? measureWeightFiles(directory: modelDirectory) : 0
+        // Measure weight file sizes on disk (shallow single-directory stat, resolving HF Hub
+        // symlinks). Dense draft models (Fix #72) and local dense models rely on the exact
+        // on-disk byte count too; when no weight files exist yet this returns 0 and `plan()`
+        // falls back to `estimatedParamsB`.
+        let weightSize = measureWeightFiles(directory: modelDirectory)
 
         let layerTypes = config.layerTypes ?? config.textConfig?.layerTypes
         var profile = ModelProfile(
@@ -537,13 +540,14 @@ enum ModelProfiler {
         }
     }
 
-    /// Sum the sizes of all weight files (.safetensors) in the directory.
-    /// Handles HuggingFace Hub's symlink-to-blobs structure.
-    private static func measureWeightFiles(directory: URL) -> Int {
+    /// Sum the sizes of all top-level weight files (.safetensors, .bin, .gguf) in the directory.
+    /// Handles HuggingFace Hub's symlink-to-blobs structure and ignores dangling symlinks or
+    /// directories whose name happens to end in a weight extension.
+    static func measureWeightFiles(directory: URL) -> Int {
         let fm = FileManager.default
         var totalSize = 0
 
-        // Look for .safetensors files
+        // Look for .safetensors, .bin, or .gguf files
         if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsSubdirectoryDescendants]) {
             for case let fileURL as URL in enumerator {
                 let name = fileURL.lastPathComponent
@@ -551,6 +555,7 @@ enum ModelProfiler {
                     // Resolve symlinks (HF Hub stores weights as symlinks to blobs/)
                     let resolvedURL = fileURL.resolvingSymlinksInPath()
                     if let attrs = try? fm.attributesOfItem(atPath: resolvedURL.path),
+                       (attrs[.type] as? FileAttributeType) == .typeRegular,
                        let size = attrs[.size] as? Int {
                         totalSize += size
                     }

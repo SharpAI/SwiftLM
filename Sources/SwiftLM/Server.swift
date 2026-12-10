@@ -777,21 +777,19 @@ struct MLXServer: AsyncParsableCommand {
         let isHubId = !ModelStorage.isLocalDirectoryPath(modelId)
             && !FileManager.default.fileExists(atPath: modelId)
 
-        var modelConfig: ModelConfiguration
-        if ModelStorage.isLocalDirectoryPath(modelId) {
-            print("[SwiftLM] Loading from local directory: \(modelId)")
-            modelConfig = ModelConfiguration(directory: URL(filePath: modelId))
-        } else if let localDirectory = ModelStorage.validatedContentDirectory(for: modelId) {
-            // Any validated copy in the shared HF cache, in any supported layout. Note
-            // this deliberately does NOT use localLoadDirectory: that skips the
-            // materialized `models/<org>/<name>` layout on the grounds that HubApi
-            // resolves it, which is true for the app but not here — the CLI's HubApi
-            // below is rooted at Application Support, so a model the app downloaded is
-            // invisible to it and would be fetched again (#110).
-            print("[SwiftLM] Loading from local cache: \(localDirectory.path)")
-            modelConfig = ModelConfiguration(directory: localDirectory)
-        } else {
-            modelConfig = ModelConfiguration(id: modelId)
+        var modelConfig = resolveModelConfiguration(for: modelId)
+        if case .directory(let localDirectory) = modelConfig.id {
+            if ModelStorage.isLocalDirectoryPath(modelId) {
+                print("[SwiftLM] Loading from local directory: \(modelId)")
+            } else {
+                // Any validated copy in the shared HF cache, in any supported layout. Note
+                // this deliberately does NOT use localLoadDirectory: that skips the
+                // materialized `models/<org>/<name>` layout on the grounds that HubApi
+                // resolves it, which is true for the app but not here — the CLI's HubApi
+                // below is rooted at Application Support, so a model the app downloaded is
+                // invisible to it and would be fetched again (#110).
+                print("[SwiftLM] Loading from local cache: \(localDirectory.path)")
+            }
         }
         
         // ── Pre-load profiling (only when needed) ──
@@ -799,14 +797,10 @@ struct MLXServer: AsyncParsableCommand {
         // planning (line ~474), so it must be declared at this scope.
         // ModelProfiler.profile() does a filesystem walk; only run it when
         // --stream-experts is active to avoid startup overhead on normal launches.
-        // ModelStorage first: resolveModelDirectory predates the layout work and knows
-        // only ~/Library/Caches and ~/.cache with a mandatory snapshots/ level, so for a
-        // hand-copied or huggingface-cli model it returns nil — which skipped the MoE
-        // guard *and* the ExpertStreamingConfig activation while still setting lazyLoad,
-        // i.e. lazy weights with no streamer (the #112 memory shape) and no diagnostic.
-        var modelDirectory =
-            ModelStorage.validatedContentDirectory(for: modelId)
-            ?? resolveModelDirectory(modelId: modelId)
+        // resolveModelDirectory checks ModelStorage.validatedContentDirectory first, then
+        // ModelStorage.cacheRoot (HF_HUB_CACHE / HF_HOME / ~/.cache), the CLI Hub cache
+        // under Application Support, and legacy cache roots across all supported layouts.
+        var modelDirectory = resolveModelDirectory(modelId: modelId)
         var modelDirectoryComplete = false
         // --info doesn't download; don't profile a copy that is clearly partial.
         if self.streamExperts, self.info, isHubId, let dir = modelDirectory,
@@ -885,14 +879,7 @@ struct MLXServer: AsyncParsableCommand {
         // repeating the filesystem walk.  Use weightFileSizeBytes (exact bytes)
         // instead of weightMemoryGB * 1_073_741_824 to avoid the ~7% GiB/GB
         // mismatch flagged in Copilot review (weightMemoryGB = bytes / 1e9, not /2^30).
-        let draftFootprintBytes: Int
-        if let draftPath = self.draftModel,
-           let draftDir = resolveModelDirectory(modelId: draftPath),
-           let draftProfile = ModelProfiler.profile(modelDirectory: draftDir, modelId: draftPath) {
-            draftFootprintBytes = draftProfile.weightFileSizeBytes
-        } else {
-            draftFootprintBytes = 0
-        }
+        let draftFootprintBytes = resolveDraftFootprintBytes(draftModel: self.draftModel)
 
         if self.streamExperts, let modelDir = modelDirectory {
             setenv("EXPERIMENTAL_SSD_STREAM", modelDir.path, 1)
@@ -1193,18 +1180,11 @@ struct MLXServer: AsyncParsableCommand {
         let numDraftTokensConfig = self.numDraftTokens
         if let draftModelPath = self.draftModel, !self.dflash {
             print("[SwiftLM] Loading draft model for speculative decoding: \(draftModelPath)")
-            var draftConfig: ModelConfiguration
-            let draftFM = FileManager.default
-            if draftFM.fileExists(atPath: draftModelPath) {
-                var isDir: ObjCBool = false
-                draftFM.fileExists(atPath: draftModelPath, isDirectory: &isDir)
-                if isDir.boolValue {
-                    draftConfig = ModelConfiguration(directory: URL(filePath: draftModelPath))
-                } else {
-                    draftConfig = ModelConfiguration(id: draftModelPath)
-                }
-            } else {
-                draftConfig = ModelConfiguration(id: draftModelPath)
+            var draftConfig = resolveModelConfiguration(for: draftModelPath)
+            if case .directory(let localDirectory) = draftConfig.id,
+               !ModelStorage.isLocalDirectoryPath(draftModelPath)
+            {
+                print("[SwiftLM] Loading draft model from local cache: \(localDirectory.path)")
             }
             // Fix #72: mirror lazyLoad so the draft model's weights are mmap'd
             // (not eagerly paged into unified RAM) when SSD streaming is active.
@@ -1238,14 +1218,7 @@ struct MLXServer: AsyncParsableCommand {
         var mtpAssistantModelRef: (any DualModelMTP)? = nil
         if self.mtp, let assistantPath = self.mtpAssistantModel {
             print("[SwiftLM] Loading MTP assistant: \(assistantPath)")
-            var assistantConfig: ModelConfiguration
-            if FileManager.default.fileExists(atPath: assistantPath) {
-                assistantConfig = ModelConfiguration(directory: URL(filePath: assistantPath))
-            } else if let local = ModelStorage.validatedContentDirectory(for: assistantPath) {
-                assistantConfig = ModelConfiguration(directory: local)
-            } else {
-                assistantConfig = ModelConfiguration(id: assistantPath)
-            }
+            var assistantConfig = resolveModelConfiguration(for: assistantPath)
             if self.streamExperts { assistantConfig.lazyLoad = true }
             let assistantDownloader = HubDownloader(hub: HubApi(downloadBase: cacheRoot))
             phase = .mtpAssistantLoad
@@ -1832,40 +1805,118 @@ func computeSSDMemoryBudget(totalRAMBytes: UInt64, draftWeightBytes: Int = 0) ->
 
 // ── Model Directory Resolution ───────────────────────────────────────────────
 
-/// Resolve a model ID to its local directory (if already downloaded).
-/// Checks: 1) local path, 2) HuggingFace Hub cache.
-/// Returns nil if the model hasn't been downloaded yet.
-func resolveModelDirectory(modelId: String) -> URL? {
+/// Build a `ModelConfiguration` for a CLI model flag (`--model`, `--draft-model`,
+/// `--mtp-assistant-model`), preferring: 1) direct local directory path, 2) a verified
+/// local copy in `ModelStorage` (honouring `HF_HUB_CACHE` / `HF_HOME` and all supported
+/// cache layouts so cached models are not re-downloaded into Application Support), and
+/// 3) the HuggingFace model ID for `HubApi` resolution/download.
+func resolveModelConfiguration(
+    for modelId: String,
+    validatedDirectory: (String) -> URL? = ModelStorage.validatedContentDirectory(for:)
+) -> ModelConfiguration {
+    if ModelStorage.isLocalDirectoryPath(modelId) {
+        return ModelConfiguration(directory: URL(filePath: modelId))
+    }
+    if let localDirectory = validatedDirectory(modelId) {
+        return ModelConfiguration(directory: localDirectory)
+    }
+    return ModelConfiguration(id: modelId)
+}
+
+/// Exact on-disk weight footprint (in bytes) of the configured draft model, or 0 when
+/// no draft model is configured or its files are not present locally.
+func resolveDraftFootprintBytes(
+    draftModel: String?,
+    searchRoots: [URL]? = nil
+) -> Int {
+    guard let draftPath = draftModel,
+          let draftDir = resolveModelDirectory(modelId: draftPath, searchRoots: searchRoots),
+          let draftProfile = ModelProfiler.profile(modelDirectory: draftDir, modelId: draftPath)
+    else {
+        return 0
+    }
+    return draftProfile.weightFileSizeBytes
+}
+
+private func hasModelConfig(in directory: URL) -> Bool {
+    let url = directory.appendingPathComponent("config.json")
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: url.path) else { return false }
+    let resolved = url.resolvingSymlinksInPath()
+    guard let attrs = try? fm.attributesOfItem(atPath: resolved.path),
+          (attrs[.type] as? FileAttributeType) == .typeRegular,
+          let size = attrs[.size] as? Int
+    else {
+        return false
+    }
+    return size > 0
+}
+
+private func defaultModelCacheRoots() -> [URL] {
+    let fm = FileManager.default
+    let candidates: [URL] = [
+        ModelStorage.cacheRoot,
+        URL.applicationSupportDirectory
+            .appendingPathComponent("MLX", isDirectory: true)
+            .appendingPathComponent("HuggingFace", isDirectory: true),
+        fm.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("huggingface/hub", isDirectory: true),
+        fm.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/huggingface/hub", isDirectory: true),
+    ].compactMap { $0 }
+
+    var seen: Set<String> = []
+    var unique: [URL] = []
+    for root in candidates {
+        let key = root.standardizedFileURL.path
+        if seen.insert(key).inserted {
+            unique.append(root)
+        }
+    }
+    return unique
+}
+
+private func resolveModelDirectory(
+    modelId: String,
+    components: [String],
+    inCacheRoot root: URL
+) -> URL? {
     let fm = FileManager.default
 
-    // Direct local path
-    if ModelStorage.isLocalDirectoryPath(modelId) {
-        let url = URL(filePath: modelId)
-        // Verify config.json exists
-        if fm.fileExists(atPath: url.appendingPathComponent("config.json").path) {
-            return url
+    // 1. Swift Hub materialized layout: <root>/models/<org>/<name>
+    if components.count >= 2 {
+        let materialized = components.reduce(root.appendingPathComponent("models", isDirectory: true)) {
+            $0.appendingPathComponent($1, isDirectory: true)
+        }
+        if hasModelConfig(in: materialized) {
+            return materialized
         }
     }
 
-    // HuggingFace Hub cache: ~/Library/Caches/huggingface/hub/models--{org}--{model}/snapshots/{hash}/
-    // Also check: ~/.cache/huggingface/hub/models--{org}--{model}/snapshots/{hash}/
-    let hubModelDir = modelId.replacingOccurrences(of: "/", with: "--")
+    // 2. HuggingFace Hub cache layout: <root>/models--<org>--<name>/...
+    let hubDir = root.appendingPathComponent(ModelStorage.hubDirName(for: modelId), isDirectory: true)
+    let snapshotsDir = hubDir.appendingPathComponent("snapshots", isDirectory: true)
 
-    let cacheDirs: [URL] = [
-        // macOS standard: ~/Library/Caches/huggingface
-        fm.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("huggingface/hub/models--\(hubModelDir)"),
-        // Unix standard: ~/.cache/huggingface
-        fm.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache/huggingface/hub/models--\(hubModelDir)")
-    ].compactMap { $0 }
-
-    for cacheDir in cacheDirs {
-        let snapshotsDir = cacheDir.appendingPathComponent("snapshots")
-        guard let snapshots = try? fm.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: [.isDirectoryKey]) else {
-            continue
+    // Prefer refs/main so pinned or rolled-back revisions win over newer snapshot mtimes.
+    let refsMain = hubDir.appendingPathComponent("refs/main")
+    if let hash = try? String(contentsOf: refsMain, encoding: .utf8)
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+       !hash.isEmpty, !hash.contains("/"), hash != ".", hash != ".."
+    {
+        let refSnapshot = snapshotsDir.appendingPathComponent(hash, isDirectory: true)
+        if hasModelConfig(in: refSnapshot) {
+            return refSnapshot
         }
-        // Use the most recently modified snapshot
+    }
+
+    let mainSnapshot = snapshotsDir.appendingPathComponent("main", isDirectory: true)
+    if hasModelConfig(in: mainSnapshot) {
+        return mainSnapshot
+    }
+
+    if let snapshots = try? fm.contentsOfDirectory(
+        at: snapshotsDir, includingPropertiesForKeys: [.isDirectoryKey])
+    {
         let sorted = snapshots
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             .sorted { a, b in
@@ -1873,10 +1924,66 @@ func resolveModelDirectory(modelId: String) -> URL? {
                 let bDate = (try? fm.attributesOfItem(atPath: b.path)[.modificationDate] as? Date) ?? .distantPast
                 return aDate > bDate
             }
-        if let latest = sorted.first {
-            if fm.fileExists(atPath: latest.appendingPathComponent("config.json").path) {
-                return latest
-            }
+        if let valid = sorted.first(where: { hasModelConfig(in: $0) }) {
+            return valid
+        }
+    }
+
+    // Hand-copied models--<org>--<name>/ directory with files directly inside (issue #110).
+    if hasModelConfig(in: hubDir) {
+        return hubDir
+    }
+
+    // 3. Hand-copied plain layout: <root>/<org>/<name> or <root>/<name> (issue #110),
+    //    excluding the shared `models/` wrapper and org directories inside it.
+    let isWrapper = components[0].compare("models", options: [.caseInsensitive]) == .orderedSame
+    if !(isWrapper && components.count < 3) {
+        let plain = components.reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }
+        if hasModelConfig(in: plain) {
+            return plain
+        }
+    }
+
+    return nil
+}
+
+/// Resolve a model ID to its local directory (if already downloaded).
+/// Checks: 1) direct local directory path, 2) validated `ModelStorage` copy (when using
+/// default roots), and 3) all supported layouts across `searchRoots` (`ModelStorage.cacheRoot`,
+/// which honours `HF_HUB_CACHE` / `HF_HOME`, the CLI Hub download root under Application
+/// Support, and legacy `~/Library/Caches` / `~/.cache` HuggingFace Hub roots).
+/// Returns nil if the model hasn't been downloaded yet.
+func resolveModelDirectory(
+    modelId: String,
+    searchRoots: [URL]? = nil
+) -> URL? {
+    // 1. Direct local path
+    if ModelStorage.isLocalDirectoryPath(modelId) {
+        let url = URL(filePath: modelId)
+        return hasModelConfig(in: url) ? url : nil
+    }
+
+    guard !modelId.isEmpty, !modelId.hasPrefix("/") else { return nil }
+    let rawComponents = modelId.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    guard !rawComponents.isEmpty,
+          rawComponents.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+    else {
+        return nil
+    }
+
+    // 2. Prefer a verified complete ModelStorage copy when using default roots.
+    if searchRoots == nil,
+       let validated = ModelStorage.validatedContentDirectory(for: modelId),
+       hasModelConfig(in: validated)
+    {
+        return validated
+    }
+
+    // 3. Scan cache roots in priority order across all supported layouts.
+    let roots = searchRoots ?? defaultModelCacheRoots()
+    for root in roots {
+        if let found = resolveModelDirectory(modelId: modelId, components: rawComponents, inCacheRoot: root) {
+            return found
         }
     }
 

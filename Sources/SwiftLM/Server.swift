@@ -2915,6 +2915,17 @@ func handleChatCompletion(
     // the prompt tail detects this without hard-coding any particular template:
     // 32 tokens comfortably covers the trailing `<|im_start|>assistant\n<think>\n`
     // while keeping the decode negligible.
+    //
+    // When the library reads the reasoning itself (`splitsReasoningForChat`), the standard path
+    // writes the opening delimiter back into the text before the first reasoning token, so the
+    // prompt must not also count as pre-opened. DFlash builds its own handler without a
+    // reasoning protocol and keeps the inline text, so it stays as it was.
+    let reinlinedReasoning: ReasoningConfig? =
+        (dflashModel != nil && dflashTargetModel != nil)
+        ? nil
+        : await container.perform { context in
+            context.splitsReasoningForChat ? context.configuration.reasoningConfig : nil
+        }
     var thinkingPreOpened = false
     if enableThinking {
         let tail = await container.tokenizer.decode(tokenIds: Array(promptTokens.suffix(32)), skipSpecialTokens: false)
@@ -2923,6 +2934,13 @@ func handleChatCompletion(
             print("[SwiftLM] Chat template pre-opened the thinking block — parsing output as reasoning until the closing tag.")
         }
     }
+
+    // The library reads the reasoning on the standard path when `reinlinedReasoning` is set. Tell
+    // it what the whole prompt shows: generation is often given only the part of the prompt the KV
+    // cache did not cover, which no longer includes the opening delimiter. Its reasoning then comes
+    // back inline with an explicit opening delimiter, so the handlers must not also start inside it.
+    let reasoningPrimedForLibrary = thinkingPreOpened
+    let handlersStartInThinking = thinkingPreOpened && reinlinedReasoning == nil
 
     // llama-server style: announce prefill start
     print("srv  slot_launch: id 0 | prompt=\(promptTokenCount)t | thinking=\(enableThinking) | prefilling...")
@@ -2988,7 +3006,7 @@ func handleChatCompletion(
         // Thinking stays inline: this server splits `<think>…</think>` out of `.chunk` text itself
         // (`ThinkingStateTracker`) and maps it to `reasoning_content`. The thinking budget above
         // still reads the real config from the container.
-        let context = context.withInlineReasoning
+        let context = context.forChatGeneration
         let cache = try context.model.newCache(parameters: params)
 
         // ── TurboQuant: enable 3-bit KV compression on every KVCacheSimple layer ──
@@ -3100,7 +3118,8 @@ func handleChatCompletion(
             stream = try MLXLMCommon.generate(
                 input: LMInput(text: sliceText(lmInput.text, from: boundary)),
                 cache: cache, state: state, parameters: params, context: context,
-                components: genComponents)
+                components: genComponents, tools: toolSpecs,
+                reasoningPrimedInside: reasoningPrimedForLibrary)
         } else if let boundary = rotatingBoundary {
             var start = await promptCache.restore(newTokens: promptTokens, into: cache) ?? 0
             if start >= promptLength {
@@ -3124,7 +3143,8 @@ func handleChatCompletion(
             }
             stream = try MLXLMCommon.generate(
                 input: LMInput(text: sliceText(lmInput.text, from: start)),
-                cache: cache, parameters: params, context: context, components: genComponents)
+                cache: cache, parameters: params, context: context, components: genComponents,
+                tools: toolSpecs, reasoningPrimedInside: reasoningPrimedForLibrary)
         } else if let draftRef = draftModelRef {
             // Speculative decoding path: draft model generates candidates, main model verifies.
             // Bypass prompt cache to avoid draft/main KV drift on partial-match restores.
@@ -3132,7 +3152,8 @@ func handleChatCompletion(
             print("[SwiftLM] Draft model type: \(type(of: draftRef.model))")
             stream = try MLXLMCommon.generate(
                 input: lmInput, cache: cache, parameters: params, context: context,
-                draftModel: draftRef.model, numDraftTokens: numDraftTokens
+                draftModel: draftRef.model, numDraftTokens: numDraftTokens, tools: toolSpecs,
+                reasoningPrimedInside: reasoningPrimedForLibrary
             )
         } else if !skipPromptCache, let cachedCount = await promptCache.restore(newTokens: promptTokens, into: cache) {
             // Cache hit: KV state is pre-populated up to cachedCount tokens.
@@ -3149,25 +3170,31 @@ func handleChatCompletion(
             let trimmedInput = LMInput(text: sliceText(lmInput.text, from: startIndex))
             if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
                 stream = try MLXLMCommon.generateMTP(
-                    input: trimmedInput, cache: cache, parameters: params, context: mtpCtx, numMTPTokens: config.numMtpTokens
+                    input: trimmedInput, cache: cache, parameters: params, context: mtpCtx,
+                    numMTPTokens: config.numMtpTokens, tools: toolSpecs,
+                    reasoningPrimedInside: reasoningPrimedForLibrary
                 )
             } else {
                 stream = try MLXLMCommon.generate(
                     input: trimmedInput, cache: cache, parameters: params, context: context,
-                    components: genComponents
+                    components: genComponents, tools: toolSpecs,
+                    reasoningPrimedInside: reasoningPrimedForLibrary
                 )
             }
         } else {
             // Cache miss: process the full prompt.
             if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
                 stream = try MLXLMCommon.generateMTP(
-                    input: lmInput, cache: cache, parameters: params, context: mtpCtx, numMTPTokens: config.numMtpTokens
+                    input: lmInput, cache: cache, parameters: params, context: mtpCtx,
+                    numMTPTokens: config.numMtpTokens, tools: toolSpecs,
+                    reasoningPrimedInside: reasoningPrimedForLibrary
                 )
             } else {
                 let start = try await snapshotPrompt(from: 0)
                 stream = try MLXLMCommon.generate(
                     input: start == 0 ? lmInput : LMInput(text: sliceText(lmInput.text, from: start)),
-                    cache: cache, parameters: params, context: context, components: genComponents
+                    cache: cache, parameters: params, context: context, components: genComponents,
+                    tools: toolSpecs, reasoningPrimedInside: reasoningPrimedForLibrary
                 )
             }
         }
@@ -3211,14 +3238,14 @@ func handleChatCompletion(
         }
         return (stream, onPrefillDone)
     }
-        return (stream, onPrefillDone)
+        return (reinlinedReasoning.map { reinliningReasoning(stream, config: $0) } ?? stream, onPrefillDone)
     }  // end startGeneration
 
     if isStream {
         return handleChatStreaming(
             startGeneration: startGeneration, modelId: modelId, stopSequences: stopSequences,
             includeUsage: includeUsage, promptTokenCount: promptTokenCount,
-            enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
+            enableThinking: enableThinking, thinkingPreOpened: handlersStartInThinking,
             jsonMode: jsonMode, tokenEcho: config.tokenEcho,
             allowedToolCalls: chatReq.allowedToolCalls, slot: slot,
             stats: stats, genStart: genStart, prefillStart: prefillStart,
@@ -3230,12 +3257,12 @@ func handleChatCompletion(
         // non-streaming response writes nothing until the end. The generation then ran
         // to max_tokens for nobody and held the slot the whole time (and with the
         // default --parallel 1, every later request behind it).
-        return try await cancellingOnClientDisconnect(channel) { [enableThinking, thinkingPreOpened] in
+        return try await cancellingOnClientDisconnect(channel) { [enableThinking, handlersStartInThinking] in
             let (stream, onPrefillDone) = try await startGeneration()
             return try await handleChatNonStreaming(
                 stream: stream, modelId: modelId, stopSequences: stopSequences,
                 promptTokenCount: promptTokenCount, enableThinking: enableThinking,
-                thinkingPreOpened: thinkingPreOpened, jsonMode: jsonMode, tokenEcho: config.tokenEcho,
+                thinkingPreOpened: handlersStartInThinking, jsonMode: jsonMode, tokenEcho: config.tokenEcho,
                 allowedToolCalls: chatReq.allowedToolCalls,
                 slot: slot, stats: stats, genStart: genStart, prefillStart: prefillStart,
                 onPrefillDone: onPrefillDone
@@ -3790,8 +3817,9 @@ func handleChatStreaming(
         generationLoop: for await generation in stream {
             if stopped { break }
             switch generation {
-            case .chunk(let text, _):
-                completionTokenCount += 1
+            case .chunk(let text, let tokenId):
+                // Delimiters the reasoning adapter re-inlines carry no token id: they are not generated tokens.
+                if tokenId != syntheticDelimiterTokenId { completionTokenCount += 1 }
                 fullText += text
                 unscannedStopChars += text.count
                 // GPU yield: prevent Metal from starving macOS WindowServer
@@ -4046,9 +4074,10 @@ func handleChatNonStreaming(
     let stopWindow = stopScanWindow(stopSequences)
     generationLoop: for await generation in stream {
         switch generation {
-        case .chunk(let text, _):
+        case .chunk(let text, let tokenId):
             fullText += text
-            completionTokenCount += 1
+            // See the matching comment in `handleChatStreaming`: synthetic delimiters are not tokens.
+            if tokenId != syntheticDelimiterTokenId { completionTokenCount += 1 }
             // End generation at the first stop sequence, as the streaming path does. The
             // text is trimmed below either way; continuing only spends compute and bills
             // the client for tokens that are discarded. `.info` never arrives on this
@@ -5314,6 +5343,9 @@ struct ChatCompletionRequest: Decodable {
         let content: MessageContent?
         let tool_calls: [ToolCallResponse]?
         let tool_call_id: String?
+        /// The tool's name on a `tool` message. Templates that print it (and the library's
+        /// `Chat.Message.tool(_:id:name:)`) need it; `var` keeps the memberwise default of nil.
+        var name: String?
 
         /// Extract plain text from content (handles both string and multipart)
         var textContent: String {
@@ -5414,7 +5446,7 @@ struct ChatCompletionRequest: Decodable {
                 }
                 return .assistant(text, images: imgs, toolCalls: formattedToolCalls)
             case "tool":
-                return .tool(text, id: tool_call_id)
+                return .tool(text, id: tool_call_id, name: name)
             default:
                 return .user(text, images: imgs, audios: aud)
             }

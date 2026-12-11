@@ -2919,22 +2919,16 @@ func handleChatCompletion(
     // the prompt tail detects this without hard-coding any particular template:
     // 32 tokens comfortably covers the trailing `<|im_start|>assistant\n<think>\n`
     // while keeping the decode negligible.
-    var thinkingPreOpened = false
-    var preOpenedThinkingTag: String? = nil
+    let thinkingPreOpened: Bool
     if enableThinking {
         let tail = await container.tokenizer.decode(tokenIds: Array(promptTokens.suffix(32)), skipSpecialTokens: false)
-        if let matchedTag = ThinkingStateTracker.unclosedThinkingTag(in: tail) {
-            thinkingPreOpened = true
-            preOpenedThinkingTag = matchedTag
+        thinkingPreOpened = ThinkingStateTracker.opensUnclosedThinkingBlock(tail)
+        if thinkingPreOpened {
             print("[SwiftLM] Chat template pre-opened the thinking block — parsing output as reasoning until the closing tag.")
         }
+    } else {
+        thinkingPreOpened = false
     }
-    let configuredReasoning = await container.configuration.reasoningConfig
-    let chatReasoning = chatReasoningParameter(
-        enableThinking: enableThinking,
-        configured: configuredReasoning,
-        preOpenedTag: preOpenedThinkingTag)
-    let decoderSplitsReasoning = chatReasoning != nil
 
     // llama-server style: announce prefill start
     print("srv  slot_launch: id 0 | prompt=\(promptTokenCount)t | thinking=\(enableThinking) | prefilling...")
@@ -2961,16 +2955,17 @@ func handleChatCompletion(
         let dflashTokenizer = await container.tokenizer
         let dflashConfiguration = await container.configuration
         // The token handler the standard path uses (`chatGenerateStream` builds the same
-        // one): it turns the model's tool-call protocol into `.toolCall` events, splits
-        // reasoning before `ToolCallProcessor` sees it when thinking is active (so stray
-        // backticks inside pre-opened `<think>` cannot shield a later tool call), and
-        // honours the model's stop strings.
+        // one): it turns the model's tool-call protocol into `.toolCall` events, shields
+        // inline thinking spans from `ToolCallProcessor` while preserving `<think>`/`</think>`
+        // tags for the server's stop checks and thinking splitters, and honours the model's
+        // stop strings.
         let dflashHandler = makeChatTokenLoopHandler(
             tokenizer: dflashTokenizer,
             configuration: dflashConfiguration,
             tools: toolSpecs,
             toolCallPolicy: params.toolCallPolicy,
-            reasoning: chatReasoning)
+            enableThinking: enableThinking,
+            thinkingPreOpened: thinkingPreOpened)
         // The end-of-sequence set the standard path stops on. Without it DFlash ran
         // to max_tokens past `<|im_end|>` (#224). The handler may add ids of its own,
         // as it does in the standard loop.
@@ -2997,10 +2992,11 @@ func handleChatCompletion(
 
     // ── Cache-aware generation (standard path) ──
     let (stream, onPrefillDone) = try await container.perform { context -> (AsyncStream<Generation>, (() async -> Void)?) in
-        // Keep `chatReasoning` explicit via `chatGenerateStream` (`generateLoopTask` +
-        // `TextToolTokenLoopHandler`) instead of `MLXLMCommon.generate`: prompt-cache
-        // paths slice `lmInput` down to the uncached suffix (often 1 token), where
-        // `generate`'s own tail check would miss a pre-opened `<think>` in the full prompt.
+        // Thinking stays inline: `chatGenerateStream` uses `ChatTokenLoopHandler` so
+        // non-framed thinking spans bypass `ToolCallProcessor` (preventing stray backticks
+        // inside pre-opened `<think>` from swallowing tool calls) while keeping `<think>` /
+        // `</think>` inline in `.chunk` for client stop sequences, `ThinkingStateTracker`,
+        // and `extractThinkingBlock`, and forwarding `tools` across all cache/draft/MTP paths.
         let cache = try context.model.newCache(parameters: params)
 
         // ── TurboQuant: enable 3-bit KV compression on every KVCacheSimple layer ──
@@ -3112,7 +3108,8 @@ func handleChatCompletion(
             stream = try chatGenerateStream(
                 input: LMInput(text: sliceText(lmInput.text, from: boundary)),
                 cache: cache, state: state, parameters: params, context: context,
-                components: genComponents, tools: toolSpecs, reasoning: chatReasoning)
+                components: genComponents, tools: toolSpecs,
+                enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
         } else if let boundary = rotatingBoundary {
             var start = await promptCache.restore(newTokens: promptTokens, into: cache) ?? 0
             if start >= promptLength {
@@ -3137,7 +3134,7 @@ func handleChatCompletion(
             stream = try chatGenerateStream(
                 input: LMInput(text: sliceText(lmInput.text, from: start)),
                 cache: cache, parameters: params, context: context, components: genComponents,
-                tools: toolSpecs, reasoning: chatReasoning)
+                tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
         } else if let draftRef = draftModelRef {
             // Speculative decoding path: draft model generates candidates, main model verifies.
             // Bypass prompt cache to avoid draft/main KV drift on partial-match restores.
@@ -3146,7 +3143,7 @@ func handleChatCompletion(
             stream = try chatGenerateStream(
                 input: lmInput, cache: cache, parameters: params, context: context,
                 draftModel: draftRef.model, numDraftTokens: numDraftTokens,
-                tools: toolSpecs, reasoning: chatReasoning
+                tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
             )
         } else if !skipPromptCache, let cachedCount = await promptCache.restore(newTokens: promptTokens, into: cache) {
             // Cache hit: KV state is pre-populated up to cachedCount tokens.
@@ -3165,12 +3162,13 @@ func handleChatCompletion(
                 stream = try chatGenerateStream(
                     input: trimmedInput, cache: cache, parameters: params, context: mtpCtx,
                     mtp: true, numMTPTokens: config.numMtpTokens,
-                    tools: toolSpecs, reasoning: chatReasoning
+                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
                 )
             } else {
                 stream = try chatGenerateStream(
                     input: trimmedInput, cache: cache, parameters: params, context: context,
-                    components: genComponents, tools: toolSpecs, reasoning: chatReasoning
+                    components: genComponents, tools: toolSpecs,
+                    enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
                 )
             }
         } else {
@@ -3179,14 +3177,14 @@ func handleChatCompletion(
                 stream = try chatGenerateStream(
                     input: lmInput, cache: cache, parameters: params, context: mtpCtx,
                     mtp: true, numMTPTokens: config.numMtpTokens,
-                    tools: toolSpecs, reasoning: chatReasoning
+                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
                 )
             } else {
                 let start = try await snapshotPrompt(from: 0)
                 stream = try chatGenerateStream(
                     input: start == 0 ? lmInput : LMInput(text: sliceText(lmInput.text, from: start)),
                     cache: cache, parameters: params, context: context, components: genComponents,
-                    tools: toolSpecs, reasoning: chatReasoning
+                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
                 )
             }
         }
@@ -3238,7 +3236,6 @@ func handleChatCompletion(
             startGeneration: startGeneration, modelId: modelId, stopSequences: stopSequences,
             includeUsage: includeUsage, promptTokenCount: promptTokenCount,
             enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
-            decoderSplitsReasoning: decoderSplitsReasoning,
             jsonMode: jsonMode, tokenEcho: config.tokenEcho,
             allowedToolCalls: chatReq.allowedToolCalls, slot: slot,
             stats: stats, genStart: genStart, prefillStart: prefillStart,
@@ -3250,14 +3247,12 @@ func handleChatCompletion(
         // non-streaming response writes nothing until the end. The generation then ran
         // to max_tokens for nobody and held the slot the whole time (and with the
         // default --parallel 1, every later request behind it).
-        return try await cancellingOnClientDisconnect(channel) { [enableThinking, thinkingPreOpened, decoderSplitsReasoning] in
+        return try await cancellingOnClientDisconnect(channel) { [enableThinking, thinkingPreOpened] in
             let (stream, onPrefillDone) = try await startGeneration()
             return try await handleChatNonStreaming(
                 stream: stream, modelId: modelId, stopSequences: stopSequences,
                 promptTokenCount: promptTokenCount, enableThinking: enableThinking,
-                thinkingPreOpened: thinkingPreOpened,
-                decoderSplitsReasoning: decoderSplitsReasoning,
-                jsonMode: jsonMode, tokenEcho: config.tokenEcho,
+                thinkingPreOpened: thinkingPreOpened, jsonMode: jsonMode, tokenEcho: config.tokenEcho,
                 allowedToolCalls: chatReq.allowedToolCalls,
                 slot: slot, stats: stats, genStart: genStart, prefillStart: prefillStart,
                 onPrefillDone: onPrefillDone
@@ -3272,64 +3267,657 @@ func handleChatCompletion(
 /// another dialect's marker (such as `[TOOL_CALLS]`) are not dropped as incomplete calls.
 let chatToolCallPolicy = ToolCallPolicy(recovery: .disabled)
 
-/// Builds the `TextToolTokenLoopHandler` shared by DFlash and `chatGenerateStream`.
+/// Incremental filter for model-configured stop strings (such as `<|im_end|>`),
+/// retaining only a proper-prefix tail so partial stop strings never leak downstream.
+private struct ModelStopStringFilter {
+    private let stopStrings: [String]
+    private var buffer = ""
+    private(set) var isStopped = false
+
+    init(stopStrings: Set<String>) {
+        self.stopStrings = stopStrings.filter { !$0.isEmpty }.sorted {
+            $0.count == $1.count ? $0 < $1 : $0.count > $1.count
+        }
+    }
+
+    var isEnabled: Bool { !stopStrings.isEmpty }
+
+    mutating func process(_ chunk: String) -> (text: String?, stopped: Bool) {
+        guard !isStopped else { return (nil, true) }
+        guard isEnabled else { return (chunk.isEmpty ? nil : chunk, false) }
+        buffer += chunk
+        if let (prefix, _) = checkStopSequences(buffer, stopSequences: stopStrings) {
+            buffer = ""
+            isStopped = true
+            return (prefix.isEmpty ? nil : prefix, true)
+        }
+        let holdLength = pendingStopPrefixLength(buffer, stopSequences: stopStrings)
+        let emitCount = buffer.count - holdLength
+        guard emitCount > 0 else { return (nil, false) }
+        let splitIndex = buffer.index(buffer.startIndex, offsetBy: emitCount)
+        let emitted = String(buffer[..<splitIndex])
+        buffer = String(buffer[splitIndex...])
+        return (emitted.isEmpty ? nil : emitted, false)
+    }
+
+    mutating func finish() -> String? {
+        guard isEnabled, !isStopped, !buffer.isEmpty else { return nil }
+        let remaining = buffer
+        buffer = ""
+        return remaining
+    }
+}
+
+private extension TokenLoopDisposition {
+    var shouldContinueLoop: Bool {
+        if case .more = self { return true }
+        return false
+    }
+}
+
+/// Token decoder for non-framed chat formats that keeps thinking tags inline in `.chunk`
+/// while keeping thinking content out of `ToolCallProcessor` / `TextToolCallRecoveryScanner`.
+///
+/// Keeping thinking inline preserves `ThinkingStateTracker`, `extractThinkingBlock`
+/// (including stripping a repeated `<think>` on pre-opened blocks), and client `stop`
+/// sequences that equal or span `</think>`. Shielding thinking spans from `ToolCallProcessor`
+/// prevents stray backticks or unclosed code fences inside pre-opened `<think>` or Gemma 4
+/// `<|channel>thought\n` blocks from swallowing a subsequent tool call. Inside thinking,
+/// a tool-call start marker (`<tool_call>` / `<|tool_call>`) only promotes to
+/// `ToolCallProcessor` when it forms a real end-of-turn tool call with no closing thinking
+/// delimiter — prose mentions and rehearsed calls before `</think>` stay in reasoning.
+struct InlineThinkingToolDecoder {
+    private enum Phase {
+        case responding
+        case insideToolCall
+        case thinking
+        case thinkingImplicitCandidate
+    }
+
+    private enum OpenerCheck {
+        case matchesOpener
+        case needMore
+        case notACall
+    }
+
+    private enum CandidateInspection {
+        case hold(completePrefixEnd: String.Index?, hasTrailingContent: Bool)
+        case rejectUpTo(String.Index)
+    }
+
+    private static let maximumImplicitCandidateBytes = 65_536
+
+    private var detokenizer: any StreamingDetokenizer
+    private var stopStringFilter: ModelStopStringFilter
+    private let format: ToolCallFormat
+    private let parser: any ToolCallParser
+    private let toolCallProcessor: ToolCallProcessor
+    private let enableThinking: Bool
+    private let nativeStartTag: String?
+    private let nativeEndTag: String?
+    private let implicitEndTag: String?
+    private let respondingTags: [String]
+    private let thinkingTags: [String]
+
+    private var phase: Phase
+    private var pending = ""
+    private var candidate = ""
+    private var lastToken: Int = 0
+
+    init(
+        tokenizer: any MLXLMCommon.Tokenizer,
+        stopStrings: Set<String>,
+        format: ToolCallFormat,
+        tools: [[String: any Sendable]]?,
+        toolCallPolicy: ToolCallPolicy,
+        enableThinking: Bool,
+        thinkingPreOpened: Bool,
+        reasoningConfig: ReasoningConfig?
+    ) {
+        self.detokenizer = tokenizer.makeStreamingDetokenizer()
+        self.stopStringFilter = ModelStopStringFilter(stopStrings: stopStrings)
+        self.format = format
+        let parser = format.createParser()
+        self.parser = parser
+        self.toolCallProcessor = ToolCallProcessor(
+            format: format, tools: tools, toolCallPolicy: toolCallPolicy)
+        self.enableThinking = enableThinking
+        let hasFrame = parser.startTag != nil && parser.endTag != nil
+        self.nativeStartTag = hasFrame ? parser.startTag : nil
+        self.nativeEndTag = hasFrame ? parser.endTag : nil
+        if let startTag = self.nativeStartTag {
+            let allowsImplicit = reasoningConfig?.implicitEndDelimiters.contains(startTag)
+                ?? (startTag == "<tool_call>" || startTag == "<|tool_call>")
+            self.implicitEndTag = allowsImplicit ? startTag : nil
+        } else {
+            self.implicitEndTag = nil
+        }
+        self.respondingTags = ThinkingStateTracker.openTags + (self.nativeStartTag.map { [$0] } ?? [])
+        self.thinkingTags = ThinkingStateTracker.closeTags + (self.implicitEndTag.map { [$0] } ?? [])
+        self.phase = (enableThinking && thinkingPreOpened) ? .thinking : .responding
+    }
+
+    mutating func onToken(
+        _ token: Int,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        lastToken = token
+        detokenizer.append(token: token)
+        guard let chunk = detokenizer.next() else { return .more }
+        return processText(chunk, emit: emit)
+    }
+
+    mutating func onGenerationEnd(
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        if !stopStringFilter.isStopped {
+            if let text = detokenizer.finish() {
+                let disp = processText(text, emit: emit)
+                if case .cancelled = disp { return .cancelled }
+            }
+            if let text = stopStringFilter.finish() {
+                let disp = route(text, emit: emit)
+                if case .cancelled = disp { return .cancelled }
+            }
+        }
+        return finishState(emit: emit)
+    }
+
+    private mutating func processText(
+        _ chunk: String,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        let result = stopStringFilter.process(chunk)
+        if let text = result.text {
+            let disp = route(text, emit: emit)
+            if !disp.shouldContinueLoop { return disp }
+        }
+        return result.stopped ? .stop : .more
+    }
+
+    private mutating func route(
+        _ text: String,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        guard !text.isEmpty else { return .more }
+        guard enableThinking else {
+            return emitToolOutputs(toolCallProcessor.processChunkOutputs(text), emit: emit)
+        }
+
+        switch phase {
+        case .thinkingImplicitCandidate:
+            candidate += text
+        case .responding, .insideToolCall, .thinking:
+            pending += text
+        }
+
+        while true {
+            switch phase {
+            case .responding:
+                guard !pending.isEmpty else { return .more }
+                let openRange = ThinkingStateTracker.firstRange(
+                    in: pending, of: ThinkingStateTracker.openTags)
+                let toolRange = nativeStartTag.flatMap { pending.range(of: $0) }
+
+                if let toolRange, openRange.map({ toolRange.lowerBound < $0.lowerBound }) ?? true {
+                    if toolRange.lowerBound > pending.startIndex {
+                        let before = String(pending[..<toolRange.lowerBound])
+                        let disp = emitToolOutputs(
+                            toolCallProcessor.processChunkOutputs(before), emit: emit)
+                        if !disp.shouldContinueLoop { return disp }
+                    }
+                    let toolSlice: String
+                    if let endTag = nativeEndTag,
+                       let endRange = pending.range(
+                           of: endTag, range: toolRange.upperBound..<pending.endIndex)
+                    {
+                        toolSlice = String(pending[toolRange.lowerBound..<endRange.upperBound])
+                        pending = String(pending[endRange.upperBound...])
+                    } else {
+                        toolSlice = String(pending[toolRange.lowerBound...])
+                        pending = ""
+                    }
+                    let outputs = toolCallProcessor.processChunkOutputs(toolSlice)
+                    let disp = emitToolOutputs(outputs, emit: emit)
+                    if !disp.shouldContinueLoop { return disp }
+                    let closedCall = outputs.contains {
+                        switch $0 {
+                        case .toolCall, .rejectedToolCall: true
+                        case .response: false
+                        }
+                    }
+                    if !closedCall {
+                        phase = .insideToolCall
+                    }
+                    continue
+                }
+
+                if let openRange {
+                    if openRange.lowerBound > pending.startIndex {
+                        let before = String(pending[..<openRange.lowerBound])
+                        let disp = emitToolOutputs(
+                            toolCallProcessor.processChunkOutputs(before), emit: emit)
+                        if !disp.shouldContinueLoop { return disp }
+                    }
+                    let matchedTag = pending[openRange]
+                    let canExtend = ThinkingStateTracker.openTags.contains {
+                        $0.count > matchedTag.count && $0.hasPrefix(matchedTag)
+                    }
+                    if openRange.upperBound == pending.endIndex, canExtend {
+                        pending = String(matchedTag)
+                        return .more
+                    }
+                    guard emit(.chunk(String(matchedTag), tokenId: lastToken)) else {
+                        return .cancelled
+                    }
+                    pending.removeSubrange(pending.startIndex..<openRange.upperBound)
+                    phase = .thinking
+                    continue
+                }
+
+                let holdLen = pendingStopPrefixLength(pending, stopSequences: respondingTags)
+                let emitCount = pending.count - holdLen
+                if emitCount > 0 {
+                    let split = pending.index(pending.startIndex, offsetBy: emitCount)
+                    let safe = String(pending[..<split])
+                    pending = String(pending[split...])
+                    let disp = emitToolOutputs(
+                        toolCallProcessor.processChunkOutputs(safe), emit: emit)
+                    if !disp.shouldContinueLoop { return disp }
+                }
+                return .more
+
+            case .insideToolCall:
+                guard !pending.isEmpty else { return .more }
+                let slice: String
+                if let endTag = nativeEndTag, let endRange = pending.range(of: endTag) {
+                    slice = String(pending[..<endRange.upperBound])
+                    pending = String(pending[endRange.upperBound...])
+                } else {
+                    slice = pending
+                    pending = ""
+                }
+                let outputs = toolCallProcessor.processChunkOutputs(slice)
+                let disp = emitToolOutputs(outputs, emit: emit)
+                if !disp.shouldContinueLoop { return disp }
+                let finished = outputs.contains {
+                    switch $0 {
+                    case .toolCall, .rejectedToolCall: true
+                    case .response(let r): !r.isEmpty
+                    }
+                }
+                if finished {
+                    phase = .responding
+                    continue
+                }
+                if pending.isEmpty { return .more }
+
+            case .thinking:
+                guard !pending.isEmpty else { return .more }
+                let closeRange = ThinkingStateTracker.firstRange(
+                    in: pending, of: ThinkingStateTracker.closeTags)
+                let implicitRange = implicitEndTag.flatMap { pending.range(of: $0) }
+
+                if let closeRange,
+                   implicitRange.map({ closeRange.lowerBound <= $0.lowerBound }) ?? true
+                {
+                    let segment = String(pending[..<closeRange.upperBound])
+                    pending.removeSubrange(pending.startIndex..<closeRange.upperBound)
+                    guard emit(.chunk(segment, tokenId: lastToken)) else { return .cancelled }
+                    phase = .responding
+                    continue
+                }
+
+                if let implicitRange {
+                    if implicitRange.lowerBound > pending.startIndex {
+                        let before = String(pending[..<implicitRange.lowerBound])
+                        guard emit(.chunk(before, tokenId: lastToken)) else { return .cancelled }
+                    }
+                    candidate = String(pending[implicitRange.lowerBound...])
+                    pending = ""
+                    phase = .thinkingImplicitCandidate
+                    continue
+                }
+
+                let holdLen = pendingStopPrefixLength(pending, stopSequences: thinkingTags)
+                let emitCount = pending.count - holdLen
+                if emitCount > 0 {
+                    let split = pending.index(pending.startIndex, offsetBy: emitCount)
+                    let safe = String(pending[..<split])
+                    pending = String(pending[split...])
+                    guard emit(.chunk(safe, tokenId: lastToken)) else { return .cancelled }
+                }
+                return .more
+
+            case .thinkingImplicitCandidate:
+                guard !candidate.isEmpty else {
+                    phase = .thinking
+                    continue
+                }
+                // 1. Explicit thinking close tag proves this span belonged to thinking.
+                if let closeRange = ThinkingStateTracker.firstRange(
+                    in: candidate, of: ThinkingStateTracker.closeTags)
+                {
+                    let thinkingText = String(candidate[..<closeRange.upperBound])
+                    pending = String(candidate[closeRange.upperBound...])
+                    candidate = ""
+                    guard emit(.chunk(thinkingText, tokenId: lastToken)) else { return .cancelled }
+                    phase = .responding
+                    continue
+                }
+                // 2. Bound candidate memory; advance past the leading start tag on fallback.
+                if candidate.utf8.count > Self.maximumImplicitCandidateBytes {
+                    let advance = implicitEndTag.map { min($0.count, candidate.count) } ?? candidate.count
+                    let split = candidate.index(candidate.startIndex, offsetBy: advance)
+                    let prefix = String(candidate[..<split])
+                    pending = String(candidate[split...])
+                    candidate = ""
+                    guard emit(.chunk(prefix, tokenId: lastToken)) else { return .cancelled }
+                    phase = .thinking
+                    continue
+                }
+                // 3. Classify prose mention / rehearsed call vs potential end-of-turn tool call.
+                switch inspectImplicitCandidate(candidate) {
+                case .hold:
+                    return .more
+                case .rejectUpTo(let split):
+                    let prefix = String(candidate[..<split])
+                    pending = String(candidate[split...])
+                    candidate = ""
+                    if !prefix.isEmpty {
+                        guard emit(.chunk(prefix, tokenId: lastToken)) else { return .cancelled }
+                    }
+                    phase = .thinking
+                    continue
+                }
+            }
+        }
+    }
+
+    private mutating func finishState(
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        switch phase {
+        case .responding:
+            if !pending.isEmpty {
+                let remaining = pending
+                pending = ""
+                if enableThinking, ThinkingStateTracker.openTags.contains(remaining) {
+                    guard emit(.chunk(remaining, tokenId: lastToken)) else { return .cancelled }
+                } else {
+                    let disp = emitToolOutputs(
+                        toolCallProcessor.processChunkOutputs(remaining), emit: emit)
+                    if !disp.shouldContinueLoop { return disp }
+                }
+            }
+            return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+
+        case .insideToolCall:
+            if !pending.isEmpty {
+                let remaining = pending
+                pending = ""
+                let disp = emitToolOutputs(
+                    toolCallProcessor.processChunkOutputs(remaining), emit: emit)
+                if !disp.shouldContinueLoop { return disp }
+            }
+            return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+
+        case .thinking:
+            if !pending.isEmpty {
+                let remaining = pending
+                pending = ""
+                guard emit(.chunk(remaining, tokenId: lastToken)) else { return .cancelled }
+            }
+            return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+
+        case .thinkingImplicitCandidate:
+            let buffered = candidate
+            candidate = ""
+            phase = .thinking
+            guard !buffered.isEmpty else {
+                return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+            }
+            switch inspectImplicitCandidate(buffered) {
+            case .hold(let completeEnd, let hasTrailing):
+                if let completeEnd, !hasTrailing {
+                    return promoteImplicitToolCalls(buffered, emit: emit)
+                }
+                if let completeEnd {
+                    let callsPart = String(buffered[..<completeEnd])
+                    let tailPart = String(buffered[completeEnd...])
+                    let disp = promoteImplicitToolCalls(callsPart, emit: emit)
+                    if !disp.shouldContinueLoop { return disp }
+                    if !tailPart.isEmpty {
+                        guard emit(.chunk(tailPart, tokenId: lastToken)) else { return .cancelled }
+                    }
+                    return .more
+                }
+                if parser.parse(content: buffered, tools: nil) != nil {
+                    return promoteImplicitToolCalls(buffered, emit: emit)
+                }
+                guard emit(.chunk(buffered, tokenId: lastToken)) else { return .cancelled }
+                return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+
+            case .rejectUpTo:
+                guard emit(.chunk(buffered, tokenId: lastToken)) else { return .cancelled }
+                return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+            }
+        }
+    }
+
+    private mutating func promoteImplicitToolCalls(
+        _ text: String,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        let disp1 = emitToolOutputs(
+            toolCallProcessor.processChunkOutputs(text),
+            dropWhitespaceOnlyResponse: true, emit: emit)
+        if !disp1.shouldContinueLoop { return disp1 }
+        return emitToolOutputs(
+            toolCallProcessor.processEOSOutputs(),
+            dropWhitespaceOnlyResponse: true, emit: emit)
+    }
+
+    private func emitToolOutputs(
+        _ outputs: [ToolCallProcessor.Output],
+        dropWhitespaceOnlyResponse: Bool = false,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        for output in outputs {
+            switch output {
+            case .response(let response):
+                guard !response.isEmpty else { continue }
+                if dropWhitespaceOnlyResponse, response.allSatisfy(\.isWhitespace) { continue }
+                guard emit(.chunk(response, tokenId: lastToken)) else { return .cancelled }
+            case .toolCall(let call):
+                guard emit(.toolCall(call)) else { return .cancelled }
+            case .rejectedToolCall(let rejection):
+                guard emit(.rejectedToolCall(rejection)) else { return .cancelled }
+            }
+        }
+        return .more
+    }
+
+    private func checkToolCallOpener(_ body: Substring) -> OpenerCheck {
+        let trimmed = body.drop(while: \.isWhitespace)
+        guard !trimmed.isEmpty else { return .needMore }
+        switch format {
+        case .qwen35:
+            if trimmed.hasPrefix("<function=") || trimmed.hasPrefix("{") { return .matchesOpener }
+            return "<function=".hasPrefix(trimmed) ? .needMore : .notACall
+        case .xmlFunction:
+            if trimmed.hasPrefix("<function=") { return .matchesOpener }
+            return "<function=".hasPrefix(trimmed) ? .needMore : .notACall
+        case .json:
+            return trimmed.hasPrefix("{") ? .matchesOpener : .notACall
+        case .gemma4, .gemma:
+            if trimmed.hasPrefix("call:") { return .matchesOpener }
+            return "call:".hasPrefix(trimmed) ? .needMore : .notACall
+        case .lfm2:
+            return trimmed.hasPrefix("[") ? .matchesOpener : .notACall
+        default:
+            return .matchesOpener
+        }
+    }
+
+    private func inspectImplicitCandidate(_ text: String) -> CandidateInspection {
+        guard let startTag = implicitEndTag, let endTag = nativeEndTag else {
+            return .rejectUpTo(text.endIndex)
+        }
+        var cursor = text.startIndex
+        var completePrefixEnd: String.Index? = nil
+
+        while cursor < text.endIndex {
+            guard let tokenStart = text[cursor...].firstIndex(where: { !$0.isWhitespace }) else {
+                return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: false)
+            }
+            let rest = text[tokenStart...]
+            if rest.hasPrefix(startTag) {
+                let bodyStart = text.index(tokenStart, offsetBy: startTag.count)
+                switch checkToolCallOpener(text[bodyStart...]) {
+                case .notACall:
+                    return .rejectUpTo(bodyStart)
+                case .needMore:
+                    return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: true)
+                case .matchesOpener:
+                    var searchFrom = bodyStart
+                    var matchedEnd: String.Index? = nil
+                    while let endRange = text.range(of: endTag, range: searchFrom..<text.endIndex) {
+                        let frame = String(text[tokenStart..<endRange.upperBound])
+                        if parser.parse(content: frame, tools: nil) != nil {
+                            matchedEnd = endRange.upperBound
+                            break
+                        }
+                        searchFrom = endRange.upperBound
+                    }
+                    guard let frameEnd = matchedEnd else {
+                        return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: true)
+                    }
+                    completePrefixEnd = frameEnd
+                    cursor = frameEnd
+                }
+            } else {
+                if completePrefixEnd != nil,
+                   startTag.hasPrefix(rest)
+                       || ThinkingStateTracker.closeTags.contains(where: { $0.hasPrefix(rest) })
+                {
+                    return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: true)
+                }
+                return .rejectUpTo(tokenStart)
+            }
+        }
+        return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: false)
+    }
+}
+
+/// Token-loop handler shared by DFlash and `chatGenerateStream`.
+///
+/// Framed token protocols (`.gptOSS`, `.atem`, `.inkling`) delegate directly to
+/// `TextToolTokenLoopHandler(reasoning: nil)` so their native token framing stays intact.
+/// Plain text tool formats use `InlineThinkingToolDecoder`.
+struct ChatTokenLoopHandler: TokenLoopHandler {
+    typealias Output = Generation
+
+    private var framedHandler: TextToolTokenLoopHandler?
+    private var textDecoder: InlineThinkingToolDecoder?
+
+    init(
+        tokenizer: any MLXLMCommon.Tokenizer,
+        configuration: ModelConfiguration,
+        tools: [[String: any Sendable]]?,
+        toolCallPolicy: ToolCallPolicy = chatToolCallPolicy,
+        enableThinking: Bool = false,
+        thinkingPreOpened: Bool = false
+    ) {
+        let format = configuration.toolCallFormat ?? .json
+        switch format {
+        case .gptOSS, .atem, .inkling:
+            self.framedHandler = TextToolTokenLoopHandler(
+                tokenizer: tokenizer,
+                stopStrings: configuration.effectiveStopStrings,
+                format: format,
+                tools: tools,
+                toolCallPolicy: toolCallPolicy,
+                reasoning: nil
+            )
+            self.textDecoder = nil
+        default:
+            self.framedHandler = nil
+            self.textDecoder = InlineThinkingToolDecoder(
+                tokenizer: tokenizer,
+                stopStrings: configuration.effectiveStopStrings,
+                format: format,
+                tools: tools,
+                toolCallPolicy: toolCallPolicy,
+                enableThinking: enableThinking,
+                thinkingPreOpened: thinkingPreOpened,
+                reasoningConfig: configuration.reasoningConfig
+            )
+        }
+    }
+
+    var additionalStopTokenIDs: Set<Int> { framedHandler?.additionalStopTokenIDs ?? [] }
+    var receivesStopTokens: Bool { framedHandler?.receivesStopTokens ?? false }
+
+    mutating func onToken(
+        _ token: Int,
+        logProbabilities: DeferredTokenLogProbabilities?,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        if framedHandler != nil {
+            return framedHandler!.onToken(token, logProbabilities: logProbabilities, emit: emit)
+        }
+        return textDecoder!.onToken(token, emit: emit)
+    }
+
+    mutating func onStopToken(
+        _ token: Int,
+        logProbabilities: DeferredTokenLogProbabilities?,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        if framedHandler != nil {
+            return framedHandler!.onStopToken(token, logProbabilities: logProbabilities, emit: emit)
+        }
+        return .more
+    }
+
+    mutating func onGenerationEnd(
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        if framedHandler != nil {
+            return framedHandler!.onGenerationEnd(emit: emit)
+        }
+        return textDecoder!.onGenerationEnd(emit: emit)
+    }
+
+    func infoEvent(_ info: GenerateCompletionInfo) -> Generation {
+        if let framedHandler { return framedHandler.infoEvent(info) }
+        return .info(info)
+    }
+}
+
+/// Builds the `ChatTokenLoopHandler` shared by DFlash and `chatGenerateStream`.
 func makeChatTokenLoopHandler(
     tokenizer: any MLXLMCommon.Tokenizer,
     configuration: ModelConfiguration,
     tools: [[String: any Sendable]]?,
     toolCallPolicy: ToolCallPolicy = chatToolCallPolicy,
-    reasoning: (config: ReasoningConfig, primedInside: Bool)? = nil
-) -> TextToolTokenLoopHandler {
-    TextToolTokenLoopHandler(
+    enableThinking: Bool = false,
+    thinkingPreOpened: Bool = false
+) -> ChatTokenLoopHandler {
+    ChatTokenLoopHandler(
         tokenizer: tokenizer,
-        stopStrings: configuration.effectiveStopStrings,
-        format: configuration.toolCallFormat ?? .json,
+        configuration: configuration,
         tools: tools,
         toolCallPolicy: toolCallPolicy,
-        reasoning: reasoning
+        enableThinking: enableThinking,
+        thinkingPreOpened: thinkingPreOpened
     )
 }
 
-/// Resolves the reasoning protocol passed to `TextToolTokenLoopHandler` for chat completions.
-///
-/// Running `ReasoningEventEmitter` inside the token decoder keeps reasoning spans — including
-/// template-pre-opened `<think>` blocks — out of `ToolCallProcessor` / `TextToolCallRecoveryScanner`,
-/// so stray backticks or unclosed code fences inside thinking cannot swallow a subsequent tool call.
-/// `primedInside` comes from the full rendered prompt rather than any prompt-cache-sliced suffix.
-func chatReasoningParameter(
-    enableThinking: Bool,
-    configured: ReasoningConfig?,
-    preOpenedTag: String?
-) -> (config: ReasoningConfig, primedInside: Bool)? {
-    guard enableThinking else { return nil }
-    if let preOpenedTag {
-        if let configured, preOpenedTag.hasPrefix(configured.startDelimiter) {
-            return (config: configured, primedInside: true)
-        }
-        return (config: inferredReasoningConfig(for: preOpenedTag), primedInside: true)
-    }
-    guard let configured else { return nil }
-    return (config: configured, primedInside: false)
-}
-
-private func inferredReasoningConfig(for openTag: String) -> ReasoningConfig {
-    switch openTag {
-    case "<thinking>":
-        return ReasoningConfig(
-            startDelimiter: "<thinking>", endDelimiter: "</thinking>",
-            promptStrategy: .alwaysOn)
-    case "<|channel>thought\n", "<|channel>thought":
-        return .gemma4
-    default:
-        return ReasoningConfig(
-            startDelimiter: "<think>", endDelimiter: "</think>",
-            promptStrategy: .alwaysOn)
-    }
-}
-
-/// Builds a `Generation` stream for chat completions using the same `TextToolTokenLoopHandler`
+/// Builds a `Generation` stream for chat completions using the same `ChatTokenLoopHandler`
 /// configuration across standard, block-diffusion, speculative-draft, and MTP paths, carrying
-/// the caller-resolved `reasoning` state across prompt-cache slices.
+/// `tools` and the caller-resolved inline thinking state across prompt-cache slices.
 func chatGenerateStream(
     input: LMInput,
     cache: [KVCache]? = nil,
@@ -3342,7 +3930,8 @@ func chatGenerateStream(
     mtp: Bool = false,
     numMTPTokens: Int = 1,
     tools: [[String: any Sendable]]? = nil,
-    reasoning: (config: ReasoningConfig, primedInside: Bool)? = nil
+    enableThinking: Bool = false,
+    thinkingPreOpened: Bool = false
 ) throws -> AsyncStream<Generation> {
     let iterator: any TokenIteratorProtocol
     if let draftModel {
@@ -3405,7 +3994,8 @@ func chatGenerateStream(
         configuration: context.configuration,
         tools: tools,
         toolCallPolicy: parameters.toolCallPolicy,
-        reasoning: reasoning
+        enableThinking: enableThinking,
+        thinkingPreOpened: thinkingPreOpened
     )
     let (stream, _) = generateLoopTask(
         promptTokenCount: input.text.tokens.size,
@@ -3446,7 +4036,7 @@ struct ThinkingStateTracker {
     /// enable_thinking is true (and `<think>\n\n</think>\n\n` when it is false), so
     /// the opening tag never appears in the model's own output. Comparing the last
     /// opening tag against the last closing tag distinguishes the two cases.
-    static func unclosedThinkingTag(in prompt: String) -> String? {
+    static func opensUnclosedThinkingBlock(_ prompt: String) -> Bool {
         func lastRange(of tags: [String]) -> Range<String.Index>? {
             // Latest start wins; on a tie the longest tag wins, so `<thinking>` is
             // never resolved as `<think>` + "ing>" regardless of openTags order.
@@ -3457,21 +4047,16 @@ struct ThinkingStateTracker {
                         : a.lowerBound < b.lowerBound
                 }
         }
-        guard let lastOpen = lastRange(of: openTags) else { return nil }
+        guard let lastOpen = lastRange(of: openTags) else { return false }
         if let lastClose = lastRange(of: closeTags), lastClose.lowerBound > lastOpen.lowerBound {
-            return nil
+            return false
         }
         // The tag must be the last thing in the prompt. A template that pre-opens always
         // ends `…<|im_start|>assistant\n<think>\n`, whereas a `<think>` mentioned in the
         // conversation itself is followed by more text — and treating that as pre-opened
         // would route the model's entire answer into reasoning_content, leaving content
         // empty (e.g. a user asking "explain the <think> tag").
-        guard prompt[lastOpen.upperBound...].allSatisfy({ $0.isWhitespace }) else { return nil }
-        return String(prompt[lastOpen])
-    }
-
-    static func opensUnclosedThinkingBlock(_ prompt: String) -> Bool {
-        unclosedThinkingTag(in: prompt) != nil
+        return prompt[lastOpen.upperBound...].allSatisfy { $0.isWhitespace }
     }
 
     /// Feed the next text fragment. Returns (reasoningContent, responseContent)
@@ -3754,7 +4339,6 @@ func handleChatStreaming(
     promptTokenCount: Int,
     enableThinking: Bool = false,
     thinkingPreOpened: Bool = false,
-    decoderSplitsReasoning: Bool = false,
     jsonMode: Bool = false,
     tokenEcho: Bool = true,
     allowedToolCalls: Set<String>? = nil,
@@ -3813,11 +4397,9 @@ func handleChatStreaming(
         var toolCallIndex = 0
         var completionTokenCount = 0
         var fullText = ""
-        var fullReasoningText = ""
         var stopped = false
         var firstToken = true
-        let splitThinkingFromChunks = enableThinking && !decoderSplitsReasoning
-        var tracker = ThinkingStateTracker(startInThinking: splitThinkingFromChunks && thinkingPreOpened)
+        var tracker = ThinkingStateTracker(startInThinking: enableThinking && thinkingPreOpened)
         // Raw characters handed to the thinking tracker — not necessarily characters on
         // the wire, since the tracker may still be holding a partial tag — plus the tail
         // withheld because it could still open a stop sequence. Counting consumption
@@ -3827,13 +4409,10 @@ func handleChatStreaming(
         // arriving in a later chunk merges with the previous one.
         var emittedTextCount = 0
         var heldStopTail = ""
-        var emittedReasoningCount = 0
-        var heldReasoningStopTail = ""
         let stopWindow = stopScanWindow(stopSequences)
         // Characters appended since the last stop scan. Usually one chunk, but JSON-mode
         // buffering skips the scan for its first chunks, so they must be covered later.
         var unscannedStopChars = 0
-        var unscannedReasoningStopChars = 0
         // Unconditional cleanup: guarantees heartbeat is cancelled and the
         // generation slot is returned on ALL exit paths (normal completion,
         // startGeneration failure, client disconnect, or task cancellation).
@@ -3873,7 +4452,7 @@ func handleChatStreaming(
                                     id: streamId, created: streamCreated))
             }
             // Drain anything still held for a partial tag that never completed.
-            if splitThinkingFromChunks {
+            if enableThinking {
                 let (r, c) = tracker.flush()
                 if !r.isEmpty || !c.isEmpty {
                     cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
@@ -3933,7 +4512,7 @@ func handleChatStreaming(
                 }
             }
             emittedTextCount = surviving.count
-            let (rText, cText) = splitThinkingFromChunks ? tracker.process(surviving) : ("", surviving)
+            let (rText, cText) = enableThinking ? tracker.process(surviving) : ("", surviving)
             if !rText.isEmpty || !cText.isEmpty {
                 cont.yield(sseChunk(
                     modelId: modelId,
@@ -3944,29 +4523,13 @@ func handleChatStreaming(
                 ))
             }
         }
-        func flushPendingReasoning() {
-            if !heldReasoningStopTail.isEmpty {
-                cont.yield(sseChunk(
-                    modelId: modelId,
-                    reasoningContent: heldReasoningStopTail,
-                    content: nil,
-                    finishReason: nil,
-                    id: streamId, created: streamCreated
-                ))
-                heldReasoningStopTail = ""
-            }
-            fullReasoningText = ""
-            emittedReasoningCount = 0
-            unscannedReasoningStopChars = 0
-        }
         // Drains any buffered JSON prefix, withheld stop-sequence tail, and partial
         // thinking tag so pending text is emitted in wire order before a tool call
         // or before closing the stream.
         func flushPendingText() {
-            flushPendingReasoning()
             flushJSONBuffer()
             if !heldStopTail.isEmpty {
-                let (r, c) = splitThinkingFromChunks
+                let (r, c) = enableThinking
                     ? tracker.process(heldStopTail) : ("", heldStopTail)
                 heldStopTail = ""
                 if !r.isEmpty || !c.isEmpty {
@@ -3975,7 +4538,7 @@ func handleChatStreaming(
                                         id: streamId, created: streamCreated))
                 }
             }
-            if splitThinkingFromChunks {
+            if enableThinking {
                 let (r, c) = tracker.flush()
                 if !r.isEmpty || !c.isEmpty {
                     cont.yield(sseChunk(modelId: modelId,
@@ -3990,78 +4553,7 @@ func handleChatStreaming(
         generationLoop: for await generation in stream {
             if stopped { break }
             switch generation {
-            case .reasoning(let text):
-                guard enableThinking, !text.isEmpty else { break }
-                completionTokenCount += 1
-                if completionTokenCount % 8 == 0 {
-                    try? await Task.sleep(for: .microseconds(50))
-                }
-                if firstToken {
-                    heartbeatTask?.cancel()
-                    heartbeatTask = nil
-                    activePrefillProgressHook = nil
-                    await prefillState.finish()
-                    let prefillDur = Date().timeIntervalSince(prefillStart)
-                    let prefillTokPerSec = prefillDur > 0 ? Double(promptTokenCount) / prefillDur : 0
-                    let memSnap = MemoryUtils.snapshot()
-                    print("srv  slot update: id 0 | prefill done | n_tokens=\(promptTokenCount), t=\(String(format: "%.2f", prefillDur))s, \(String(format: "%.1f", prefillTokPerSec))t/s | OS_RAM=\(String(format: "%.1f", memSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", memSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", memSnap.gpu))GB")
-                    print("srv  generate: id 0 | ", terminator: "")
-                    firstToken = false
-                }
-                if tokenEcho {
-                    print(text, terminator: "")
-                    fflush(stdout)
-                }
-                if !heldStopTail.isEmpty || (jsonBuffering && !jsonBuffer.isEmpty) {
-                    flushJSONBuffer()
-                    if !heldStopTail.isEmpty {
-                        let (r, c) = splitThinkingFromChunks
-                            ? tracker.process(heldStopTail) : ("", heldStopTail)
-                        heldStopTail = ""
-                        if !r.isEmpty || !c.isEmpty {
-                            cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
-                                                content: c.isEmpty ? nil : c, finishReason: nil,
-                                                id: streamId, created: streamCreated))
-                        }
-                    }
-                    fullText = ""
-                    emittedTextCount = 0
-                    unscannedStopChars = 0
-                }
-                fullReasoningText += text
-                unscannedReasoningStopChars += text.count
-                let stopHit = checkStopSequences(
-                    fullReasoningText, stopSequences: stopSequences,
-                    lookback: stopWindow + unscannedReasoningStopChars)
-                unscannedReasoningStopChars = 0
-                let survivingReasoning: String
-                if let (trimmedFull, _) = stopHit {
-                    survivingReasoning = String(trimmedFull.dropFirst(min(emittedReasoningCount, trimmedFull.count)))
-                    heldReasoningStopTail = ""
-                } else {
-                    let candidate = heldReasoningStopTail + text
-                    let holdLength = pendingStopPrefixLength(candidate, stopSequences: stopSequences)
-                    survivingReasoning = String(candidate.dropLast(holdLength))
-                    heldReasoningStopTail = String(candidate.suffix(holdLength))
-                }
-                emittedReasoningCount += survivingReasoning.count
-                if stopHit != nil {
-                    emitStopAndFinish(reasoningText: survivingReasoning, contentText: "")
-                    break generationLoop
-                } else if !survivingReasoning.isEmpty {
-                    cont.yield(sseChunk(
-                        modelId: modelId,
-                        reasoningContent: survivingReasoning,
-                        content: nil,
-                        finishReason: nil,
-                        id: streamId, created: streamCreated
-                    ))
-                }
-
             case .chunk(let text, _):
-                if !heldReasoningStopTail.isEmpty || !fullReasoningText.isEmpty {
-                    flushPendingReasoning()
-                }
                 completionTokenCount += 1
                 fullText += text
                 unscannedStopChars += text.count
@@ -4140,7 +4632,7 @@ func handleChatStreaming(
                 emittedTextCount += survivingText.count
 
                 // ── Route text through thinking state machine ──
-                let (reasoningText, contentText) = splitThinkingFromChunks
+                let (reasoningText, contentText) = enableThinking
                     ? tracker.process(survivingText)
                     : ("", survivingText)
 
@@ -4262,7 +4754,8 @@ func handleChatStreaming(
                     }
                 }
             default:
-                // Steering events are unused by the HTTP server.
+                // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
+                // upstream sync) are ignored: SwiftLM still splits `<think>` out of `.chunk` text itself.
                 break
             }
         }
@@ -4298,7 +4791,6 @@ func handleChatNonStreaming(
     promptTokenCount: Int,
     enableThinking: Bool = false,
     thinkingPreOpened: Bool = false,
-    decoderSplitsReasoning: Bool = false,
     jsonMode: Bool = false,
     tokenEcho: Bool = true,
     allowedToolCalls: Set<String>? = nil,
@@ -4309,7 +4801,6 @@ func handleChatNonStreaming(
     onPrefillDone: (() async -> Void)? = nil
 ) async throws -> Response {
     var fullText = ""
-    var fullReasoningText = ""
     var completionTokenCount = 0
     var collectedToolCalls: [ToolCallResponse] = []
     var tcIndex = 0
@@ -4318,30 +4809,6 @@ func handleChatNonStreaming(
     let stopWindow = stopScanWindow(stopSequences)
     generationLoop: for await generation in stream {
         switch generation {
-        case .reasoning(let text):
-            guard enableThinking, !text.isEmpty else { break }
-            fullReasoningText += text
-            completionTokenCount += 1
-            if !stopSequences.isEmpty,
-               checkStopSequences(fullReasoningText, stopSequences: stopSequences, lookback: stopWindow + text.count) != nil
-            {
-                break generationLoop
-            }
-            if completionTokenCount % 8 == 0 {
-                try? await Task.sleep(for: .microseconds(50))
-            }
-            if firstToken {
-                let prefillDur = Date().timeIntervalSince(prefillStart)
-                let prefillTokPerSec = prefillDur > 0 ? Double(promptTokenCount) / prefillDur : 0
-                let memSnap = MemoryUtils.snapshot()
-                print("srv  slot update: id 0 | prefill done | n_tokens=\(promptTokenCount), t=\(String(format: "%.2f", prefillDur))s, \(String(format: "%.1f", prefillTokPerSec))t/s | OS_RAM=\(String(format: "%.1f", memSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", memSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", memSnap.gpu))GB")
-                print("srv  generate: id 0 | ", terminator: "")
-                firstToken = false
-            }
-            if tokenEcho {
-                print(text, terminator: "")
-                fflush(stdout)
-            }
         case .chunk(let text, _):
             fullText += text
             completionTokenCount += 1
@@ -4393,7 +4860,8 @@ func handleChatNonStreaming(
             generationStopReason = info.stopReason
             completionTokenCount = info.generationTokenCount  // real count; see handleChatStreaming
         default:
-            // Steering events are unused by the HTTP server.
+            // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
+            // upstream sync) are ignored: SwiftLM still splits `<think>` out of `.chunk` text itself.
             break
         }
     }
@@ -4412,10 +4880,6 @@ func handleChatNonStreaming(
     default:
         finishReason = "stop"
     }
-    if let (trimmedReasoning, _) = checkStopSequences(fullReasoningText, stopSequences: stopSequences) {
-        fullReasoningText = trimmedReasoning
-        finishReason = "stop"
-    }
     if let (trimmedText, _) = checkStopSequences(fullText, stopSequences: stopSequences) {
         fullText = trimmedText
         finishReason = "stop"
@@ -4425,18 +4889,13 @@ func handleChatNonStreaming(
     var reasoningContent: String? = nil
     var responseContent = fullText
     if enableThinking {
-        if decoderSplitsReasoning || !fullReasoningText.isEmpty {
-            reasoningContent = fullReasoningText.isEmpty ? nil : fullReasoningText
-            responseContent = fullText
-        } else {
-            print("srv debug: pre-extract fullText=\(fullText.prefix(40).debugDescription)")
-            let (extracted, remaining) = extractThinkingBlock(from: fullText, alreadyOpen: thinkingPreOpened)
-            print("srv debug: extracted=\(extracted != nil ? "true" : "false"), remaining_len=\(remaining.count)")
-            // `remaining` is already `fullText` when no tag was found, and it drops the closing
-            // tag when the reasoning was empty (`</think>` first, e.g. a zero thinking budget).
-            reasoningContent = extracted
-            responseContent = remaining
-        }
+        print("srv debug: pre-extract fullText=\(fullText.prefix(40).debugDescription)")
+        let (extracted, remaining) = extractThinkingBlock(from: fullText, alreadyOpen: thinkingPreOpened)
+        print("srv debug: extracted=\(extracted != nil ? "true" : "false"), remaining_len=\(remaining.count)")
+        // `remaining` is already `fullText` when no tag was found, and it drops the closing
+        // tag when the reasoning was empty (`</think>` first, e.g. a zero thinking budget).
+        reasoningContent = extracted
+        responseContent = remaining
     }
 
     // ── JSON mode cleanup ──

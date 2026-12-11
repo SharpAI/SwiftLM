@@ -30,7 +30,26 @@ final class ToolGenerationSchemaTests: XCTestCase {
 
     private static let eosTokenID = 256
     private static let imStartTokenID = 257
-    private static let vocabSize = 258
+    private static let harmonyStartID = 258
+    private static let harmonyChannelID = 259
+    private static let harmonyMessageID = 260
+    private static let harmonyEndID = 261
+    private static let harmonyCallID = 262
+    private static let harmonyReturnID = 263
+    private static let harmonyConstrainID = 264
+    private static let vocabSize = 265
+
+    private static let harmonyControlTokens: [String: Int] = [
+        "<|start|>": harmonyStartID,
+        "<|channel|>": harmonyChannelID,
+        "<|message|>": harmonyMessageID,
+        "<|end|>": harmonyEndID,
+        "<|call|>": harmonyCallID,
+        "<|return|>": harmonyReturnID,
+        "<|constrain|>": harmonyConstrainID,
+    ]
+    private static let harmonyTokenStrings: [Int: String] = Dictionary(
+        uniqueKeysWithValues: harmonyControlTokens.map { ($1, $0) })
 
     private struct ByteTokenizer: MLXLMCommon.Tokenizer {
         let promptSuffix: String
@@ -39,19 +58,34 @@ final class ToolGenerationSchemaTests: XCTestCase {
         }
         func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.utf8.map(Int.init) }
         func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
-            let bytes = tokenIds.compactMap { id -> UInt8? in
-                guard (0 ... 255).contains(id) else { return nil }
-                return UInt8(id)
+            var out = ""
+            var bytes: [UInt8] = []
+            func flushBytes() {
+                if !bytes.isEmpty {
+                    out += String(decoding: bytes, as: UTF8.self)
+                    bytes.removeAll(keepingCapacity: true)
+                }
             }
-            return String(decoding: bytes, as: UTF8.self)
+            for id in tokenIds {
+                if (0 ... 255).contains(id) {
+                    bytes.append(UInt8(id))
+                } else if !skipSpecialTokens, let special = ToolGenerationSchemaTests.harmonyTokenStrings[id] {
+                    flushBytes()
+                    out += special
+                }
+            }
+            flushBytes()
+            return out
         }
         func convertTokenToId(_ token: String) -> Int? {
             if token == "<|im_start|>" { return ToolGenerationSchemaTests.imStartTokenID }
+            if let harmonyID = ToolGenerationSchemaTests.harmonyControlTokens[token] { return harmonyID }
             guard token.utf8.count == 1 else { return nil }
             return token.utf8.first.map(Int.init)
         }
         func convertIdToToken(_ id: Int) -> String? {
             if id == ToolGenerationSchemaTests.imStartTokenID { return "<|im_start|>" }
+            if let special = ToolGenerationSchemaTests.harmonyTokenStrings[id] { return special }
             guard (0 ... 255).contains(id) else { return nil }
             return String(decoding: [UInt8(id)], as: UTF8.self)
         }
@@ -99,6 +133,13 @@ final class ToolGenerationSchemaTests: XCTestCase {
         init(output: String, promptLength: Int = 6, cacheMode: CacheMode = .simple) {
             self.promptLength = promptLength
             self.scriptedTokens = output.utf8.map(Int.init) + [ToolGenerationSchemaTests.eosTokenID]
+            self.cacheMode = cacheMode
+            super.init()
+        }
+
+        init(tokenIDs: [Int], promptLength: Int = 6, cacheMode: CacheMode = .simple) {
+            self.promptLength = promptLength
+            self.scriptedTokens = tokenIDs
             self.cacheMode = cacheMode
             super.init()
         }
@@ -700,7 +741,7 @@ final class ToolGenerationSchemaTests: XCTestCase {
 
                 <tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>
                 """,
-                "The user typed a stray ` character."
+                "The user typed a stray ` character.\n"
             ),
             (
                 "unclosed-fence",
@@ -712,7 +753,7 @@ final class ToolGenerationSchemaTests: XCTestCase {
 
                 <tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>
                 """,
-                "Inspecting snippet:\n```\nraw code without closing fence"
+                "Inspecting snippet:\n```\nraw code without closing fence\n"
             ),
         ]
 
@@ -759,7 +800,10 @@ final class ToolGenerationSchemaTests: XCTestCase {
                 XCTAssertEqual(streamed.calls.first?.name, "read_file", "stream \(tag)")
                 XCTAssertEqual(streamed.calls.first?.args["path"] as? String, "a", "stream \(tag)")
                 XCTAssertEqual(streamed.reasoningChunks.joined(), expectedReasoning, "stream \(tag)")
-                XCTAssertTrue(streamed.contentChunks.isEmpty, "stream \(tag) leaked content: \(streamed.contentChunks)")
+                XCTAssertEqual(
+                    streamed.contentChunks.joined().trimmingCharacters(in: .whitespacesAndNewlines),
+                    "",
+                    "stream \(tag) leaked non-whitespace content: \(streamed.contentChunks)")
             }
         }
     }
@@ -818,10 +862,10 @@ final class ToolGenerationSchemaTests: XCTestCase {
         }
     }
 
-    /// DFlash uses `makeChatTokenLoopHandler` with `chatToolCallPolicy` and `chatReasoningParameter`.
-    /// Verify both regressions (stray backtick in pre-opened `<think>` and `[TOOL_CALLS]` prose),
-    /// typed parameter coercion, and undeclared-tool rejection through `dflashGenerationStream`
-    /// plus `handleChatNonStreaming` / `handleChatStreaming`.
+    /// DFlash uses `makeChatTokenLoopHandler` with `chatToolCallPolicy` and inline thinking
+    /// shielding. Verify stray backticks in pre-opened `<think>`, `[TOOL_CALLS]` prose,
+    /// prose `<tool_call>` mentions, unclosed-thinking real tool calls, typed parameters,
+    /// and undeclared-tool rejection through `dflashGenerationStream`.
     func testDFlashPathMatchesRecoveryPolicyReasoningSplitTypingAndAuthorization() async throws {
         let tokenizer = ByteTokenizer()
         let config = ModelConfiguration(
@@ -833,19 +877,16 @@ final class ToolGenerationSchemaTests: XCTestCase {
         func runDFlash(
             output: String,
             enableThinking: Bool,
-            preOpenedTag: String?,
+            thinkingPreOpened: Bool,
             stream: Bool
         ) async throws -> Data {
-            let reasoning = chatReasoningParameter(
-                enableThinking: enableThinking,
-                configured: config.reasoningConfig,
-                preOpenedTag: preOpenedTag)
             let handler = makeChatTokenLoopHandler(
                 tokenizer: tokenizer,
                 configuration: config,
                 tools: readFileToolSpecs,
                 toolCallPolicy: chatToolCallPolicy,
-                reasoning: reasoning)
+                enableThinking: enableThinking,
+                thinkingPreOpened: thinkingPreOpened)
             let events = makeDFlashEventStream(for: output, tokenizer: tokenizer)
             let genStream = dflashGenerationStream(
                 events, tokenLimit: 512, stopTokenIDs: [Self.eosTokenID], handler: handler)
@@ -858,8 +899,7 @@ final class ToolGenerationSchemaTests: XCTestCase {
                     startGeneration: { (genStream, nil) },
                     modelId: "test-model", stopSequences: [], includeUsage: false,
                     promptTokenCount: 6, enableThinking: enableThinking,
-                    thinkingPreOpened: preOpenedTag != nil,
-                    decoderSplitsReasoning: reasoning != nil,
+                    thinkingPreOpened: thinkingPreOpened,
                     tokenEcho: false, slot: slot, stats: ServerStats(),
                     genStart: Date(), prefillStart: Date(), emitPrefillProgress: false)
             } else {
@@ -867,8 +907,7 @@ final class ToolGenerationSchemaTests: XCTestCase {
                     stream: genStream,
                     modelId: "test-model", stopSequences: [],
                     promptTokenCount: 6, enableThinking: enableThinking,
-                    thinkingPreOpened: preOpenedTag != nil,
-                    decoderSplitsReasoning: reasoning != nil,
+                    thinkingPreOpened: thinkingPreOpened,
                     tokenEcho: false, slot: slot, stats: ServerStats(),
                     genStart: Date(), prefillStart: Date())
             }
@@ -885,7 +924,7 @@ final class ToolGenerationSchemaTests: XCTestCase {
         <tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>
         """
         let backtickNonStream = try await runDFlash(
-            output: backtickOutput, enableThinking: true, preOpenedTag: "<think>", stream: false)
+            output: backtickOutput, enableThinking: true, thinkingPreOpened: true, stream: false)
         let backtickParsed = try parseNonStreamingToolCalls(backtickNonStream)
         XCTAssertEqual(backtickParsed.finishReason, "tool_calls")
         XCTAssertEqual(backtickParsed.calls.count, 1)
@@ -893,23 +932,25 @@ final class ToolGenerationSchemaTests: XCTestCase {
         XCTAssertEqual(backtickParsed.calls.first?.args["path"] as? String, "a")
         let backtickJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: backtickNonStream) as? [String: Any])
         let backtickMsg = try XCTUnwrap(((backtickJSON["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
-        XCTAssertEqual(backtickMsg["reasoning_content"] as? String, "The user typed a stray ` character.")
+        XCTAssertEqual(backtickMsg["reasoning_content"] as? String, "The user typed a stray ` character.\n")
         XCTAssertNil(backtickMsg["content"])
 
         let backtickStream = try await runDFlash(
-            output: backtickOutput, enableThinking: true, preOpenedTag: "<think>", stream: true)
+            output: backtickOutput, enableThinking: true, thinkingPreOpened: true, stream: true)
         let backtickSummary = try parseStreamSummary(backtickStream)
         XCTAssertEqual(backtickSummary.finishReason, "tool_calls")
         XCTAssertEqual(backtickSummary.calls.count, 1)
         XCTAssertEqual(backtickSummary.calls.first?.name, "read_file")
         XCTAssertEqual(backtickSummary.calls.first?.args["path"] as? String, "a")
-        XCTAssertEqual(backtickSummary.reasoningChunks.joined(), "The user typed a stray ` character.")
-        XCTAssertTrue(backtickSummary.contentChunks.isEmpty)
+        XCTAssertEqual(backtickSummary.reasoningChunks.joined(), "The user typed a stray ` character.\n")
+        XCTAssertEqual(
+            backtickSummary.contentChunks.joined().trimmingCharacters(in: .whitespacesAndNewlines),
+            "")
 
         // 2. Unformatted `[TOOL_CALLS]` prose -> full text preserved.
         let prose = "Mistral prefixes calls with [TOOL_CALLS] before the arguments."
         let proseData = try await runDFlash(
-            output: prose, enableThinking: false, preOpenedTag: nil, stream: false)
+            output: prose, enableThinking: false, thinkingPreOpened: false, stream: false)
         let proseJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: proseData) as? [String: Any])
         let proseChoice = try XCTUnwrap((proseJSON["choices"] as? [[String: Any]])?.first)
         XCTAssertEqual((proseChoice["message"] as? [String: Any])?["content"] as? String, prose)
@@ -917,22 +958,42 @@ final class ToolGenerationSchemaTests: XCTestCase {
 
         // 3. Typed schema parameters preserved under `recovery: .disabled`.
         let typedData = try await runDFlash(
-            output: qwenXMLReadFileOutput, enableThinking: false, preOpenedTag: nil, stream: false)
+            output: qwenXMLReadFileOutput, enableThinking: false, thinkingPreOpened: false, stream: false)
         assertTypedReadFileCall(try parseNonStreamingToolCalls(typedData), context: "DFlash typed params")
 
         // 4. Undeclared tool names still rejected under `recovery: .disabled`.
         let undeclaredData = try await runDFlash(
             output: "<tool_call><function=undeclared_fn><parameter=x>1</parameter></function></tool_call>",
-            enableThinking: false, preOpenedTag: nil, stream: false)
+            enableThinking: false, thinkingPreOpened: false, stream: false)
         let undeclaredParsed = try parseNonStreamingToolCalls(undeclaredData)
         XCTAssertTrue(undeclaredParsed.calls.isEmpty)
         XCTAssertEqual(undeclaredParsed.finishReason, "stop")
+
+        // 5. Prose `<tool_call>` mention inside thinking stays in reasoning; real call with no `</think>` parses.
+        let mentionData = try await runDFlash(
+            output: "The user asks about the <tool_call> tag. It wraps a call.\n</think>\n\nIt wraps a function call.",
+            enableThinking: true, thinkingPreOpened: true, stream: false)
+        let mentionJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: mentionData) as? [String: Any])
+        let mentionMsg = try XCTUnwrap(((mentionJSON["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+        XCTAssertEqual(
+            mentionMsg["reasoning_content"] as? String,
+            "The user asks about the <tool_call> tag. It wraps a call.\n")
+        XCTAssertEqual(mentionMsg["content"] as? String, "It wraps a function call.")
+        XCTAssertNil(mentionMsg["tool_calls"])
+
+        let unclosedCallData = try await runDFlash(
+            output: "Checking file.\n" + qwenXMLReadFileOutput,
+            enableThinking: true, thinkingPreOpened: true, stream: false)
+        let unclosedCallJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: unclosedCallData) as? [String: Any])
+        let unclosedCallMsg = try XCTUnwrap(((unclosedCallJSON["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+        assertTypedReadFileCall(try parseNonStreamingToolCalls(unclosedCallData), context: "DFlash unclosed think call")
+        XCTAssertEqual(unclosedCallMsg["reasoning_content"] as? String, "Checking file.\n")
+        XCTAssertNil(unclosedCallMsg["content"])
     }
 
-    /// When the decoder splits reasoning into `.reasoning` events, plain answers, empty
-    /// thinking blocks (e.g. `thinking_budget = 0`), and stop sequences inside reasoning
-    /// must stay accurate on both streaming and non-streaming paths.
-    func testDecoderSplitReasoningHandlesPlainAnswersEmptyBlocksAndStopSequences() async throws {
+    /// Plain answers, empty thinking blocks (e.g. `thinking_budget = 0`), and stop
+    /// sequences inside inline thinking stay accurate on both streaming and non-streaming.
+    func testInlineThinkingShieldHandlesPlainAnswersEmptyBlocksAndStopSequences() async throws {
         let preOpen = "<think>\n"
         let plainBody = """
         {"model":"test-model","stream":false,"temperature":0,"messages":[{"role":"user","content":"hi"}]}
@@ -955,13 +1016,13 @@ final class ToolGenerationSchemaTests: XCTestCase {
                 config: makeServerConfig(thinking: true))
             if stream {
                 let summary = try parseStreamSummary(data)
-                XCTAssertEqual(summary.reasoningChunks.joined(), "step 1")
-                XCTAssertEqual(summary.contentChunks.joined(), "Final answer.")
+                XCTAssertEqual(summary.reasoningChunks.joined(), "step 1\n")
+                XCTAssertEqual(summary.contentChunks.joined(), "\n\nFinal answer.")
                 XCTAssertEqual(summary.finishReason, "stop")
             } else {
                 let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
                 let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
-                XCTAssertEqual(msg["reasoning_content"] as? String, "step 1")
+                XCTAssertEqual(msg["reasoning_content"] as? String, "step 1\n")
                 XCTAssertEqual(msg["content"] as? String, "Final answer.")
             }
         }
@@ -1042,5 +1103,459 @@ final class ToolGenerationSchemaTests: XCTestCase {
             XCTAssertTrue(withToolsSummary.calls.isEmpty)
             XCTAssertEqual(withToolsSummary.finishReason, "stop")
         }
+    }
+
+    // MARK: - 8. Implicit tool-call delimiters, Harmony stops, `</think>` stops & repeated `<think>`
+
+    /// Mentioning `<tool_call>` or `<|tool_call>` in prose (or rehearsing a call before
+    /// `</think>`) inside thinking must NOT terminate reasoning early or leak `</think>`
+    /// into `content`.
+    func testMentioningToolCallTagInsideThinkingDoesNotEndReasoningEarly() async throws {
+        // 1. Qwen prose mention inside pre-opened `<think>\n`, both with and without `tools`,
+        //    non-streaming and streaming.
+        let qwenPreOpen = "<think>\n"
+        let qwenProse = """
+        The user asks about the <tool_call> tag. It wraps a call.
+        </think>
+
+        It wraps a function call.
+        """
+        let plainNonStreamBody = """
+        {"model":"test-model","stream":false,"temperature":0,"messages":[{"role":"user","content":"What does the <tool_call> tag do?"}]}
+        """
+        let plainStreamBody = """
+        {"model":"test-model","stream":true,"temperature":0,"messages":[{"role":"user","content":"What does the <tool_call> tag do?"}]}
+        """
+
+        for withTools in [false, true] {
+            for stream in [false, true] {
+                let model = ScriptedLanguageModel(
+                    output: qwenProse,
+                    promptLength: 6 + qwenPreOpen.utf8.count)
+                let container = makeContainer(
+                    model: model, format: .qwen35, promptSuffix: qwenPreOpen,
+                    reasoningConfig: QwenReasoningProtocol.qwen35)
+                let body = withTools
+                    ? readFileRequestBodyTemplate(stream)
+                    : (stream ? plainStreamBody : plainNonStreamBody)
+                let data = try await runChat(
+                    bodyJSON: body, container: container, config: makeServerConfig(thinking: true))
+                let tag = "qwen prose mention withTools=\(withTools) stream=\(stream)"
+                if stream {
+                    let summary = try parseStreamSummary(data)
+                    XCTAssertEqual(
+                        summary.reasoningChunks.joined(),
+                        "The user asks about the <tool_call> tag. It wraps a call.\n", tag)
+                    XCTAssertEqual(
+                        summary.contentChunks.joined(),
+                        "\n\nIt wraps a function call.", tag)
+                    XCTAssertFalse(summary.contentChunks.joined().contains("</think>"), tag)
+                    XCTAssertTrue(summary.calls.isEmpty, tag)
+                    XCTAssertEqual(summary.finishReason, "stop", tag)
+                } else {
+                    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    let choice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+                    let msg = try XCTUnwrap(choice["message"] as? [String: Any])
+                    XCTAssertEqual(
+                        msg["reasoning_content"] as? String,
+                        "The user asks about the <tool_call> tag. It wraps a call.\n", tag)
+                    XCTAssertEqual(msg["content"] as? String, "It wraps a function call.", tag)
+                    XCTAssertNil(msg["tool_calls"], tag)
+                    XCTAssertEqual(choice["finish_reason"] as? String, "stop", tag)
+                }
+            }
+        }
+
+        // 2. Gemma 4 prose mention of `<|tool_call>` inside pre-opened `<|channel>thought\n`.
+        let gemmaPreOpen = "<|channel>thought\n"
+        let gemmaProse = "The user asks about the <|tool_call> tag. It wraps a call.\n<channel|>\n\nIt wraps a function call."
+        for stream in [false, true] {
+            let model = ScriptedLanguageModel(
+                output: gemmaProse,
+                promptLength: 6 + gemmaPreOpen.utf8.count)
+            let container = makeContainer(
+                model: model, format: .gemma4, promptSuffix: gemmaPreOpen,
+                reasoningConfig: .gemma4)
+            let data = try await runChat(
+                bodyJSON: readFileRequestBodyTemplate(stream),
+                container: container,
+                config: makeServerConfig(thinking: true))
+            if stream {
+                let summary = try parseStreamSummary(data)
+                XCTAssertEqual(
+                    summary.reasoningChunks.joined(),
+                    "The user asks about the <|tool_call> tag. It wraps a call.\n")
+                XCTAssertEqual(summary.contentChunks.joined(), "\n\nIt wraps a function call.")
+                XCTAssertTrue(summary.calls.isEmpty)
+                XCTAssertEqual(summary.finishReason, "stop")
+            } else {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let choice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+                let msg = try XCTUnwrap(choice["message"] as? [String: Any])
+                XCTAssertEqual(
+                    msg["reasoning_content"] as? String,
+                    "The user asks about the <|tool_call> tag. It wraps a call.\n")
+                XCTAssertEqual(msg["content"] as? String, "It wraps a function call.")
+                XCTAssertNil(msg["tool_calls"])
+            }
+        }
+
+        // 3. A rehearsed complete `<tool_call>...</tool_call>` inside a closed thinking block
+        //    stays inert in reasoning_content and must not fire a phantom tool call.
+        let rehearsed = """
+        An example call is <tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>, which reads a file.
+        </think>
+
+        Use read_file with a path argument.
+        """
+        for stream in [false, true] {
+            let model = ScriptedLanguageModel(
+                output: rehearsed,
+                promptLength: 6 + qwenPreOpen.utf8.count)
+            let container = makeContainer(
+                model: model, format: .qwen35, promptSuffix: qwenPreOpen,
+                reasoningConfig: QwenReasoningProtocol.qwen35)
+            let data = try await runChat(
+                bodyJSON: readFileRequestBodyTemplate(stream),
+                container: container,
+                config: makeServerConfig(thinking: true))
+            if stream {
+                let summary = try parseStreamSummary(data)
+                XCTAssertEqual(
+                    summary.reasoningChunks.joined(),
+                    "An example call is <tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>, which reads a file.\n")
+                XCTAssertEqual(summary.contentChunks.joined(), "\n\nUse read_file with a path argument.")
+                XCTAssertTrue(summary.calls.isEmpty, "rehearsed call inside closed thinking must not execute")
+                XCTAssertEqual(summary.finishReason, "stop")
+            } else {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let choice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+                let msg = try XCTUnwrap(choice["message"] as? [String: Any])
+                XCTAssertEqual(
+                    msg["reasoning_content"] as? String,
+                    "An example call is <tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>, which reads a file.\n")
+                XCTAssertEqual(msg["content"] as? String, "Use read_file with a path argument.")
+                XCTAssertNil(msg["tool_calls"])
+            }
+        }
+    }
+
+    /// A model that starts a real tool call directly from an unclosed thinking block
+    /// (without emitting `</think>` or `<channel|>`) must still have its call(s) parsed
+    /// with full schema typing and declared-tool authorization.
+    func testRealToolCallWithoutClosingThinkStillParses() async throws {
+        let qwenPreOpen = "<think>\n"
+
+        // 1. Qwen thinking prose + real typed tool call with no `</think>` (non-streaming & streaming).
+        let qwenWithThought = "I should inspect README.md first.\n" + qwenXMLReadFileOutput
+        for stream in [false, true] {
+            let model = ScriptedLanguageModel(
+                output: qwenWithThought,
+                promptLength: 6 + qwenPreOpen.utf8.count)
+            let container = makeContainer(
+                model: model, format: .qwen35, promptSuffix: qwenPreOpen,
+                reasoningConfig: QwenReasoningProtocol.qwen35)
+            let data = try await runChat(
+                bodyJSON: readFileRequestBodyTemplate(stream),
+                container: container,
+                config: makeServerConfig(thinking: true))
+            if stream {
+                let summary = try parseStreamSummary(data)
+                assertTypedReadFileCall((summary.calls, summary.finishReason), context: "unclosed think stream")
+                XCTAssertEqual(summary.reasoningChunks.joined(), "I should inspect README.md first.\n")
+                XCTAssertTrue(summary.contentChunks.isEmpty)
+            } else {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+                assertTypedReadFileCall(try parseNonStreamingToolCalls(data), context: "unclosed think non-stream")
+                XCTAssertEqual(msg["reasoning_content"] as? String, "I should inspect README.md first.\n")
+                XCTAssertNil(msg["content"])
+            }
+        }
+
+        // 2. Immediate real tool call right inside pre-opened `<think>\n` with no reasoning & no `</think>`.
+        let immediateModel = ScriptedLanguageModel(
+            output: qwenXMLReadFileOutput,
+            promptLength: 6 + qwenPreOpen.utf8.count)
+        let immediateData = try await runChat(
+            bodyJSON: readFileRequestBodyTemplate(false),
+            container: makeContainer(
+                model: immediateModel, format: .qwen35, promptSuffix: qwenPreOpen,
+                reasoningConfig: QwenReasoningProtocol.qwen35),
+            config: makeServerConfig(thinking: true))
+        let immediateJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: immediateData) as? [String: Any])
+        let immediateMsg = try XCTUnwrap(((immediateJSON["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+        assertTypedReadFileCall(try parseNonStreamingToolCalls(immediateData), context: "immediate unclosed think")
+        XCTAssertNil(immediateMsg["reasoning_content"])
+        XCTAssertNil(immediateMsg["content"])
+
+        // 3. Prose mention of `<tool_call>` followed later by a real call with no `</think>`.
+        let mentionThenCall = """
+        The user asked about the <tool_call> tag; let me read the docs first.
+        <tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>
+        """
+        let mentionModel = ScriptedLanguageModel(
+            output: mentionThenCall,
+            promptLength: 6 + qwenPreOpen.utf8.count)
+        let mentionData = try await runChat(
+            bodyJSON: readFileRequestBodyTemplate(false),
+            container: makeContainer(
+                model: mentionModel, format: .qwen35, promptSuffix: qwenPreOpen,
+                reasoningConfig: QwenReasoningProtocol.qwen35),
+            config: makeServerConfig(thinking: true))
+        let mentionJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: mentionData) as? [String: Any])
+        let mentionMsg = try XCTUnwrap(((mentionJSON["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+        let mentionParsed = try parseNonStreamingToolCalls(mentionData)
+        XCTAssertEqual(mentionParsed.finishReason, "tool_calls")
+        XCTAssertEqual(mentionParsed.calls.count, 1)
+        XCTAssertEqual(mentionParsed.calls.first?.name, "read_file")
+        XCTAssertEqual(mentionParsed.calls.first?.args["path"] as? String, "a")
+        XCTAssertEqual(
+            mentionMsg["reasoning_content"] as? String,
+            "The user asked about the <tool_call> tag; let me read the docs first.\n")
+        XCTAssertNil(mentionMsg["content"])
+
+        // 4. Two consecutive real tool calls with no `</think>`.
+        let twoCalls = """
+        Checking both files.
+        <tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>
+        <tool_call><function=read_file><parameter=path>b</parameter></function></tool_call>
+        """
+        let twoModel = ScriptedLanguageModel(
+            output: twoCalls,
+            promptLength: 6 + qwenPreOpen.utf8.count)
+        let twoData = try await runChat(
+            bodyJSON: readFileRequestBodyTemplate(false),
+            container: makeContainer(
+                model: twoModel, format: .qwen35, promptSuffix: qwenPreOpen,
+                reasoningConfig: QwenReasoningProtocol.qwen35),
+            config: makeServerConfig(thinking: true))
+        let twoParsed = try parseNonStreamingToolCalls(twoData)
+        XCTAssertEqual(twoParsed.finishReason, "tool_calls")
+        XCTAssertEqual(twoParsed.calls.map { $0.args["path"] as? String }, ["a", "b"])
+
+        // 5. Undeclared tool call with no `</think>` is still rejected.
+        let undeclaredOutput = "Trying unknown.\n<tool_call><function=undeclared_fn><parameter=x>1</parameter></function></tool_call>"
+        let undeclaredModel = ScriptedLanguageModel(
+            output: undeclaredOutput,
+            promptLength: 6 + qwenPreOpen.utf8.count)
+        let undeclaredData = try await runChat(
+            bodyJSON: readFileRequestBodyTemplate(false),
+            container: makeContainer(
+                model: undeclaredModel, format: .qwen35, promptSuffix: qwenPreOpen,
+                reasoningConfig: QwenReasoningProtocol.qwen35),
+            config: makeServerConfig(thinking: true))
+        let undeclaredParsed = try parseNonStreamingToolCalls(undeclaredData)
+        XCTAssertTrue(undeclaredParsed.calls.isEmpty)
+        XCTAssertEqual(undeclaredParsed.finishReason, "stop")
+
+        // 6. Gemma 4 real `<|tool_call>` with no `<channel|>` (non-streaming & streaming).
+        let gemmaPreOpen = "<|channel>thought\n"
+        let gemmaOutput = "Let me check the file.\n<|tool_call>call:read_file{path:<|\"|>a<|\"|>,offset:10}<tool_call|>"
+        for stream in [false, true] {
+            let model = ScriptedLanguageModel(
+                output: gemmaOutput,
+                promptLength: 6 + gemmaPreOpen.utf8.count)
+            let container = makeContainer(
+                model: model, format: .gemma4, promptSuffix: gemmaPreOpen,
+                reasoningConfig: .gemma4)
+            let data = try await runChat(
+                bodyJSON: readFileRequestBodyTemplate(stream),
+                container: container,
+                config: makeServerConfig(thinking: true))
+            if stream {
+                let summary = try parseStreamSummary(data)
+                XCTAssertEqual(summary.finishReason, "tool_calls")
+                XCTAssertEqual(summary.calls.count, 1)
+                XCTAssertEqual(summary.calls.first?.name, "read_file")
+                XCTAssertEqual(summary.calls.first?.args["path"] as? String, "a")
+                assertJSONInt(summary.calls.first?.args["offset"], equals: 10)
+                XCTAssertEqual(summary.reasoningChunks.joined(), "Let me check the file.\n")
+                XCTAssertTrue(summary.contentChunks.isEmpty)
+            } else {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+                let parsed = try parseNonStreamingToolCalls(data)
+                XCTAssertEqual(parsed.finishReason, "tool_calls")
+                XCTAssertEqual(parsed.calls.count, 1)
+                XCTAssertEqual(parsed.calls.first?.name, "read_file")
+                XCTAssertEqual(parsed.calls.first?.args["path"] as? String, "a")
+                assertJSONInt(parsed.calls.first?.args["offset"], equals: 10)
+                XCTAssertEqual(msg["reasoning_content"] as? String, "Let me check the file.\n")
+                XCTAssertNil(msg["content"])
+            }
+        }
+    }
+
+    /// Framed protocols (gpt-oss / Harmony) emit `.reasoning` events for their analysis
+    /// channel. Client `stop` sequences (such as `["\n\n"]`) must apply only to the final
+    /// answer, never to the analysis channel.
+    func testClientStopSequencesDoNotFireInsideHarmonyReasoning() async throws {
+        func harmonyTokens(analysis: String, finalAnswer: String) -> [Int] {
+            var ids: [Int] = [Self.harmonyChannelID]
+            ids.append(contentsOf: "analysis".utf8.map(Int.init))
+            ids.append(Self.harmonyMessageID)
+            ids.append(contentsOf: analysis.utf8.map(Int.init))
+            ids.append(Self.harmonyEndID)
+            ids.append(Self.harmonyStartID)
+            ids.append(contentsOf: "assistant".utf8.map(Int.init))
+            ids.append(Self.harmonyChannelID)
+            ids.append(contentsOf: "final".utf8.map(Int.init))
+            ids.append(Self.harmonyMessageID)
+            ids.append(contentsOf: finalAnswer.utf8.map(Int.init))
+            ids.append(Self.harmonyReturnID)
+            return ids
+        }
+
+        // Case 1: `\n\n` appears inside analysis, final answer has no `\n\n` -> full answer returned.
+        let tokens1 = harmonyTokens(
+            analysis: "First paragraph\n\nSecond paragraph",
+            finalAnswer: "Final answer.")
+        for stream in [false, true] {
+            let model = ScriptedLanguageModel(tokenIDs: tokens1)
+            let container = makeContainer(model: model, format: .gptOSS)
+            let body = """
+            {"model":"test-model","stream":\(stream),"temperature":0,"stop":["\\n\\n"],"messages":[{"role":"user","content":"hi"}]}
+            """
+            let data = try await runChat(
+                bodyJSON: body, container: container, config: makeServerConfig(thinking: true))
+            if stream {
+                let summary = try parseStreamSummary(data)
+                XCTAssertEqual(summary.contentChunks.joined(), "Final answer.", "stop must not fire inside Harmony analysis")
+                XCTAssertEqual(summary.finishReason, "stop")
+            } else {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let choice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+                let msg = try XCTUnwrap(choice["message"] as? [String: Any])
+                XCTAssertEqual(msg["content"] as? String, "Final answer.", "stop must not fire inside Harmony analysis")
+                XCTAssertEqual(choice["finish_reason"] as? String, "stop")
+            }
+        }
+
+        // Case 2: `\n\n` appears in both analysis and final -> stops at the `\n\n` in final.
+        let tokens2 = harmonyTokens(
+            analysis: "Step 1\n\nStep 2",
+            finalAnswer: "First line\n\nSecond line")
+        for stream in [false, true] {
+            let model = ScriptedLanguageModel(tokenIDs: tokens2)
+            let container = makeContainer(model: model, format: .gptOSS)
+            let body = """
+            {"model":"test-model","stream":\(stream),"temperature":0,"stop":["\\n\\n"],"messages":[{"role":"user","content":"hi"}]}
+            """
+            let data = try await runChat(
+                bodyJSON: body, container: container, config: makeServerConfig(thinking: true))
+            if stream {
+                let summary = try parseStreamSummary(data)
+                XCTAssertEqual(summary.contentChunks.joined(), "First line")
+                XCTAssertEqual(summary.finishReason, "stop")
+            } else {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let choice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+                let msg = try XCTUnwrap(choice["message"] as? [String: Any])
+                XCTAssertEqual(msg["content"] as? String, "First line")
+                XCTAssertEqual(choice["finish_reason"] as? String, "stop")
+            }
+        }
+    }
+
+    /// Client stop sequences that equal or span `</think>` must still match because
+    /// thinking tags remain inline in `.chunk` before the server's stop check runs.
+    func testClientStopSequenceMatchingOrSpanningClosingThinkTag() async throws {
+        let preOpen = "<think>\n"
+        let output = "step 1\n</think>\n\nFinal answer."
+        let cases: [(stopJSON: String, expectedReasoning: String)] = [
+            (#""</think>""#, "step 1\n"),
+            (#""1\n</think>\n\nFin""#, "step "),
+        ]
+        for (stopJSON, expectedReasoning) in cases {
+            for stream in [false, true] {
+                let model = ScriptedLanguageModel(
+                    output: output,
+                    promptLength: 6 + preOpen.utf8.count)
+                let container = makeContainer(
+                    model: model, format: .qwen35, promptSuffix: preOpen,
+                    reasoningConfig: QwenReasoningProtocol.qwen35)
+                let body = """
+                {"model":"test-model","stream":\(stream),"temperature":0,"stop":[\(stopJSON)],"messages":[{"role":"user","content":"hi"}]}
+                """
+                let data = try await runChat(
+                    bodyJSON: body, container: container, config: makeServerConfig(thinking: true))
+                let tag = "stop=\(stopJSON) stream=\(stream)"
+                if stream {
+                    let summary = try parseStreamSummary(data)
+                    XCTAssertEqual(summary.reasoningChunks.joined(), expectedReasoning, tag)
+                    XCTAssertTrue(summary.contentChunks.isEmpty, tag)
+                    XCTAssertEqual(summary.finishReason, "stop", tag)
+                } else {
+                    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    let choice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+                    let msg = try XCTUnwrap(choice["message"] as? [String: Any])
+                    XCTAssertEqual(msg["reasoning_content"] as? String, expectedReasoning, tag)
+                    XCTAssertEqual(msg["content"] as? String, "", tag)
+                    XCTAssertEqual(choice["finish_reason"] as? String, "stop", tag)
+                }
+            }
+        }
+    }
+
+    /// With a pre-opened block, if the model repeats `<think>`, non-streaming
+    /// `reasoning_content` strips the leading `<think>` tag just as `extractThinkingBlock`
+    /// does on `main`, while still shielding any stray backtick before a tool call.
+    func testPreOpenedBlockStripsRepeatedLeadingThinkTagNonStreaming() async throws {
+        let preOpen = "<think>\n"
+        let plainBody = """
+        {"model":"test-model","stream":false,"temperature":0,"messages":[{"role":"user","content":"hi"}]}
+        """
+
+        let plainModel = ScriptedLanguageModel(
+            output: "<think>step 1</think>\nFinal answer.",
+            promptLength: 6 + preOpen.utf8.count)
+        let plainData = try await runChat(
+            bodyJSON: plainBody,
+            container: makeContainer(
+                model: plainModel, format: .qwen35, promptSuffix: preOpen,
+                reasoningConfig: QwenReasoningProtocol.qwen35),
+            config: makeServerConfig(thinking: true))
+        let plainJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: plainData) as? [String: Any])
+        let plainMsg = try XCTUnwrap(((plainJSON["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+        XCTAssertEqual(plainMsg["reasoning_content"] as? String, "step 1")
+        XCTAssertEqual(plainMsg["content"] as? String, "Final answer.")
+
+        let backtickModel = ScriptedLanguageModel(
+            output: "<think>stray ` character</think>\n<tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>",
+            promptLength: 6 + preOpen.utf8.count)
+        let backtickData = try await runChat(
+            bodyJSON: readFileRequestBodyTemplate(false),
+            container: makeContainer(
+                model: backtickModel, format: .qwen35, promptSuffix: preOpen,
+                reasoningConfig: QwenReasoningProtocol.qwen35),
+            config: makeServerConfig(thinking: true))
+        let backtickJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: backtickData) as? [String: Any])
+        let backtickMsg = try XCTUnwrap(((backtickJSON["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+        let backtickParsed = try parseNonStreamingToolCalls(backtickData)
+        XCTAssertEqual(backtickMsg["reasoning_content"] as? String, "stray ` character")
+        XCTAssertNil(backtickMsg["content"])
+        XCTAssertEqual(backtickParsed.finishReason, "tool_calls")
+        XCTAssertEqual(backtickParsed.calls.count, 1)
+        XCTAssertEqual(backtickParsed.calls.first?.name, "read_file")
+        XCTAssertEqual(backtickParsed.calls.first?.args["path"] as? String, "a")
+    }
+
+    /// A literal `<think>` inside a tool-call parameter value must stay part of the tool
+    /// argument rather than hijacking the decoder into thinking mode.
+    func testLiteralThinkTagInsideToolArgumentIsNotTreatedAsThinking() async throws {
+        let output = "<tool_call><function=read_file><parameter=path>docs/<think>.md</parameter></function></tool_call>"
+        let model = ScriptedLanguageModel(output: output, cacheMode: .simple)
+        let container = makeContainer(
+            model: model, format: .qwen35, reasoningConfig: QwenReasoningProtocol.qwen35)
+        let data = try await runChat(
+            bodyJSON: readFileRequestBodyTemplate(false),
+            container: container,
+            config: makeServerConfig(thinking: true))
+        let parsed = try parseNonStreamingToolCalls(data)
+        XCTAssertEqual(parsed.finishReason, "tool_calls")
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(parsed.calls.first?.name, "read_file")
+        XCTAssertEqual(parsed.calls.first?.args["path"] as? String, "docs/<think>.md")
     }
 }

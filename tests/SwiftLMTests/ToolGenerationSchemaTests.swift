@@ -1558,4 +1558,333 @@ final class ToolGenerationSchemaTests: XCTestCase {
         XCTAssertEqual(parsed.calls.first?.name, "read_file")
         XCTAssertEqual(parsed.calls.first?.args["path"] as? String, "docs/<think>.md")
     }
+
+    // MARK: - 9. Review 7608100226 regressions (think tags in args, NemotronH, bare JSON order)
+
+    private let writeFileRequestBodyTemplate: (Bool) -> String = { stream in
+        """
+        {
+          "model": "test-model",
+          "stream": \(stream),
+          "temperature": 0,
+          "messages": [{"role": "user", "content": "write notes"}],
+          "tools": [{
+            "type": "function",
+            "function": {
+              "name": "write_file",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "content": {"type": "string"}
+                }
+              }
+            }
+          }]
+        }
+        """
+    }
+
+    /// Opening `<think>` inside tool-call arguments must never hijack parsing into thinking
+    /// mode — for formats without a start/end tag pair (Mistral, Llama 3), bare JSON calls,
+    /// and after a pre-opened thinking block closes, on both streaming and non-streaming.
+    func testOpeningThinkTagInsideToolCallArgumentsIsPreserved() async throws {
+        let unpreOpenedCases: [(label: String, format: ToolCallFormat, output: String)] = [
+            (
+                "mistral",
+                .mistral,
+                #"[TOOL_CALLS]write_file[ARGS]{"content": "use <think> here"}"#
+            ),
+            (
+                "llama3",
+                .llama3,
+                #"<|python_tag|>{"name": "write_file", "arguments": {"content": "use <think> here"}}"#
+            ),
+            (
+                "bare-json",
+                .json,
+                #"{"name": "write_file", "arguments": {"content": "use <think> here"}}"#
+            ),
+        ]
+
+        for (label, format, output) in unpreOpenedCases {
+            for stream in [false, true] {
+                let model = ScriptedLanguageModel(output: output, cacheMode: .simple)
+                let container = makeContainer(model: model, format: format)
+                let data = try await runChat(
+                    bodyJSON: writeFileRequestBodyTemplate(stream),
+                    container: container,
+                    config: makeServerConfig(thinking: true))
+                let tag = "\(label) stream=\(stream)"
+                if stream {
+                    let summary = try parseStreamSummary(data)
+                    XCTAssertEqual(summary.finishReason, "tool_calls", tag)
+                    XCTAssertEqual(summary.calls.count, 1, tag)
+                    XCTAssertEqual(summary.calls.first?.name, "write_file", tag)
+                    XCTAssertEqual(summary.calls.first?.args["content"] as? String, "use <think> here", tag)
+                    XCTAssertTrue(summary.reasoningChunks.isEmpty, "\(tag) leaked reasoning: \(summary.reasoningChunks)")
+                } else {
+                    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+                    let parsed = try parseNonStreamingToolCalls(data)
+                    XCTAssertEqual(parsed.finishReason, "tool_calls", tag)
+                    XCTAssertEqual(parsed.calls.count, 1, tag)
+                    XCTAssertEqual(parsed.calls.first?.name, "write_file", tag)
+                    XCTAssertEqual(parsed.calls.first?.args["content"] as? String, "use <think> here", tag)
+                    XCTAssertNil(msg["reasoning_content"], tag)
+                }
+            }
+        }
+
+        // Same after a pre-opened `<think>\n` block closes: once past `</think>`, bare JSON
+        // and Mistral calls containing `<think>` in arguments must still parse cleanly.
+        let preOpen = "<think>\n"
+        for (label, format, callText) in [
+            ("post-think-bare-json", ToolCallFormat.json, #"{"name": "write_file", "arguments": {"content": "use <think> here"}}"#),
+            ("post-think-mistral", ToolCallFormat.mistral, #"[TOOL_CALLS]write_file[ARGS]{"content": "use <think> here"}"#),
+        ] {
+            let output = "plan\n</think>\n" + callText
+            for stream in [false, true] {
+                let model = ScriptedLanguageModel(
+                    output: output, promptLength: 6 + preOpen.utf8.count, cacheMode: .simple)
+                let container = makeContainer(model: model, format: format, promptSuffix: preOpen)
+                let data = try await runChat(
+                    bodyJSON: writeFileRequestBodyTemplate(stream),
+                    container: container,
+                    config: makeServerConfig(thinking: true))
+                let tag = "\(label) stream=\(stream)"
+                if stream {
+                    let summary = try parseStreamSummary(data)
+                    XCTAssertEqual(summary.finishReason, "tool_calls", tag)
+                    XCTAssertEqual(summary.calls.count, 1, tag)
+                    XCTAssertEqual(summary.calls.first?.name, "write_file", tag)
+                    XCTAssertEqual(summary.calls.first?.args["content"] as? String, "use <think> here", tag)
+                    XCTAssertEqual(summary.reasoningChunks.joined(), "plan\n", tag)
+                } else {
+                    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+                    let parsed = try parseNonStreamingToolCalls(data)
+                    XCTAssertEqual(parsed.finishReason, "tool_calls", tag)
+                    XCTAssertEqual(parsed.calls.count, 1, tag)
+                    XCTAssertEqual(parsed.calls.first?.name, "write_file", tag)
+                    XCTAssertEqual(parsed.calls.first?.args["content"] as? String, "use <think> here", tag)
+                    XCTAssertEqual(msg["reasoning_content"] as? String, "plan\n", tag)
+                }
+            }
+        }
+    }
+
+    /// A closing `</think>` or `<channel|>` inside tool-call arguments of an unclosed-thinking
+    /// call (streamed byte-by-byte across every tag boundary) must NOT split the tool call.
+    func testClosingThinkTagInsideUnclosedThinkingToolCallArguments() async throws {
+        struct CaseSpec {
+            let label: String
+            let format: ToolCallFormat
+            let preOpen: String
+            let reasoningConfig: ReasoningConfig?
+            let output: String
+            let expectedReasoning: String?
+            let expectedContentArg: String
+        }
+
+        let cases: [CaseSpec] = [
+            CaseSpec(
+                label: "qwen35-xml-immediate",
+                format: .qwen35,
+                preOpen: "<think>\n",
+                reasoningConfig: QwenReasoningProtocol.qwen35,
+                output: "<tool_call><function=write_file><parameter=content>strip the </think> tag</parameter></function></tool_call>",
+                expectedReasoning: nil,
+                expectedContentArg: "strip the </think> tag"
+            ),
+            CaseSpec(
+                label: "qwen35-xml-with-thought",
+                format: .qwen35,
+                preOpen: "<think>\n",
+                reasoningConfig: QwenReasoningProtocol.qwen35,
+                output: "Updating docs.\n<tool_call><function=write_file><parameter=content>strip the </think> tag</parameter></function></tool_call>",
+                expectedReasoning: "Updating docs.\n",
+                expectedContentArg: "strip the </think> tag"
+            ),
+            CaseSpec(
+                label: "json-format",
+                format: .json,
+                preOpen: "<think>\n",
+                reasoningConfig: QwenReasoningProtocol.qwen3,
+                output: #"<tool_call>{"name": "write_file", "arguments": {"content": "strip the </think> tag"}}</tool_call>"#,
+                expectedReasoning: nil,
+                expectedContentArg: "strip the </think> tag"
+            ),
+            CaseSpec(
+                label: "gemma4-channel",
+                format: .gemma4,
+                preOpen: "<|channel>thought\n",
+                reasoningConfig: .gemma4,
+                output: "Updating docs.\n<|tool_call>call:write_file{content:<|\"|>strip the <channel|> tag<|\"|>}<tool_call|>",
+                expectedReasoning: "Updating docs.\n",
+                expectedContentArg: "strip the <channel|> tag"
+            ),
+        ]
+
+        for spec in cases {
+            for stream in [false, true] {
+                let model = ScriptedLanguageModel(
+                    output: spec.output,
+                    promptLength: 6 + spec.preOpen.utf8.count,
+                    cacheMode: .simple)
+                let container = makeContainer(
+                    model: model, format: spec.format, promptSuffix: spec.preOpen,
+                    reasoningConfig: spec.reasoningConfig)
+                let data = try await runChat(
+                    bodyJSON: writeFileRequestBodyTemplate(stream),
+                    container: container,
+                    config: makeServerConfig(thinking: true))
+                let tag = "\(spec.label) stream=\(stream)"
+                if stream {
+                    let summary = try parseStreamSummary(data)
+                    XCTAssertEqual(summary.finishReason, "tool_calls", tag)
+                    XCTAssertEqual(summary.calls.count, 1, tag)
+                    XCTAssertEqual(summary.calls.first?.name, "write_file", tag)
+                    XCTAssertEqual(summary.calls.first?.args["content"] as? String, spec.expectedContentArg, tag)
+                    XCTAssertEqual(summary.reasoningChunks.joined(), spec.expectedReasoning ?? "", tag)
+                    XCTAssertTrue(summary.contentChunks.isEmpty, "\(tag) leaked content: \(summary.contentChunks)")
+                } else {
+                    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+                    let parsed = try parseNonStreamingToolCalls(data)
+                    XCTAssertEqual(parsed.finishReason, "tool_calls", tag)
+                    XCTAssertEqual(parsed.calls.count, 1, tag)
+                    XCTAssertEqual(parsed.calls.first?.name, "write_file", tag)
+                    XCTAssertEqual(parsed.calls.first?.args["content"] as? String, spec.expectedContentArg, tag)
+                    XCTAssertEqual(msg["reasoning_content"] as? String, spec.expectedReasoning, tag)
+                    XCTAssertNil(msg["content"], tag)
+                }
+            }
+        }
+    }
+
+    /// NemotronH declares a `ReasoningConfig` with empty `implicitEndDelimiters` while using
+    /// `.xmlFunction` (`<tool_call>` / `</tool_call>`). A real call emitted without `</think>`
+    /// must still parse, while a prose mention of `<tool_call>` stays in reasoning.
+    func testNemotronHUnclosedThinkingToolCallAndProseMention() async throws {
+        let nemotronReasoning = ReasoningConfig(
+            startDelimiter: "<think>", endDelimiter: "</think>",
+            promptStrategy: .templateFlag(key: "enable_thinking", defaultOn: true))
+        XCTAssertTrue(nemotronReasoning.implicitEndDelimiters.isEmpty)
+        let preOpen = "<think>\n"
+
+        // 1. Real call without `</think>` (non-streaming & streaming).
+        let callOutput = "Checking file.\n<tool_call><function=read_file><parameter=path>a</parameter></function></tool_call>"
+        for stream in [false, true] {
+            let model = ScriptedLanguageModel(
+                output: callOutput, promptLength: 6 + preOpen.utf8.count)
+            let container = makeContainer(
+                model: model, format: .xmlFunction, promptSuffix: preOpen,
+                reasoningConfig: nemotronReasoning)
+            let data = try await runChat(
+                bodyJSON: readFileRequestBodyTemplate(stream),
+                container: container,
+                config: makeServerConfig(thinking: true))
+            if stream {
+                let summary = try parseStreamSummary(data)
+                XCTAssertEqual(summary.finishReason, "tool_calls")
+                XCTAssertEqual(summary.calls.count, 1)
+                XCTAssertEqual(summary.calls.first?.name, "read_file")
+                XCTAssertEqual(summary.calls.first?.args["path"] as? String, "a")
+                XCTAssertEqual(summary.reasoningChunks.joined(), "Checking file.\n")
+                XCTAssertTrue(summary.contentChunks.isEmpty)
+            } else {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+                let parsed = try parseNonStreamingToolCalls(data)
+                XCTAssertEqual(parsed.finishReason, "tool_calls")
+                XCTAssertEqual(parsed.calls.count, 1)
+                XCTAssertEqual(parsed.calls.first?.name, "read_file")
+                XCTAssertEqual(parsed.calls.first?.args["path"] as? String, "a")
+                XCTAssertEqual(msg["reasoning_content"] as? String, "Checking file.\n")
+                XCTAssertNil(msg["content"])
+            }
+        }
+
+        // 2. Prose mention of `<tool_call>` inside thinking still stays in reasoning.
+        let proseOutput = "The user asks about the <tool_call> tag.\n</think>\n\nIt wraps a call."
+        let proseModel = ScriptedLanguageModel(
+            output: proseOutput, promptLength: 6 + preOpen.utf8.count)
+        let proseData = try await runChat(
+            bodyJSON: readFileRequestBodyTemplate(false),
+            container: makeContainer(
+                model: proseModel, format: .xmlFunction, promptSuffix: preOpen,
+                reasoningConfig: nemotronReasoning),
+            config: makeServerConfig(thinking: true))
+        let proseJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: proseData) as? [String: Any])
+        let proseMsg = try XCTUnwrap(((proseJSON["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+        XCTAssertEqual(proseMsg["reasoning_content"] as? String, "The user asks about the <tool_call> tag.\n")
+        XCTAssertEqual(proseMsg["content"] as? String, "It wraps a call.")
+        XCTAssertNil(proseMsg["tool_calls"])
+    }
+
+    /// A bare-JSON answer containing `"<think>"` with `tools` declared must never emit
+    /// `"<think>..."` ahead of the buffered JSON prefix (matching `main`'s wire order on
+    /// both streaming and non-streaming, with and without a prior pre-opened thinking block).
+    func testBareJSONAnswerContainingThinkTagPreservesOutputOrder() async throws {
+        let payload = #"{"note": "use <think> here"}"#
+
+        // 1. Not pre-opened: `TextToolTokenLoopHandler` / `ToolCallProcessor` buffers the
+        //    JSON value intact and emits `{"note": "use <think> here"}` in source order.
+        for format in [ToolCallFormat.json, .qwen35] {
+            for stream in [false, true] {
+                let model = ScriptedLanguageModel(output: payload, cacheMode: .simple)
+                let container = makeContainer(model: model, format: format)
+                let data = try await runChat(
+                    bodyJSON: readFileRequestBodyTemplate(stream),
+                    container: container,
+                    config: makeServerConfig(thinking: true))
+                let tag = "bare-json format=\(format) stream=\(stream)"
+                if stream {
+                    // Verify SSE wire order: content prefix `{"note": "use ` must arrive
+                    // BEFORE reasoning ` here"}` (never reordered).
+                    var orderedKinds: [(kind: String, text: String)] = []
+                    for raw in String(decoding: data, as: UTF8.self).components(separatedBy: "\n") {
+                        let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard line.hasPrefix("data: {") else { continue }
+                        let event = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any])
+                        guard let choice = (event["choices"] as? [[String: Any]])?.first,
+                              let delta = choice["delta"] as? [String: Any]
+                        else { continue }
+                        if let c = delta["content"] as? String { orderedKinds.append(("content", c)) }
+                        if let r = delta["reasoning_content"] as? String { orderedKinds.append(("reasoning", r)) }
+                    }
+                    XCTAssertGreaterThanOrEqual(orderedKinds.count, 2, tag)
+                    XCTAssertEqual(orderedKinds.first?.kind, "content", "JSON prefix must arrive before <think> (\(tag)): \(orderedKinds)")
+                    XCTAssertEqual(orderedKinds.filter { $0.kind == "content" }.map(\.text).joined(), #"{"note": "use "#, tag)
+                    XCTAssertEqual(orderedKinds.filter { $0.kind == "reasoning" }.map(\.text).joined(), #" here"}"#, tag)
+                } else {
+                    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+                    // Matches `extractThinkingBlock(from: "{\"note\": \"use <think> here\"}", alreadyOpen: false)` on `main`.
+                    XCTAssertEqual(msg["content"] as? String, #"{"note": "use"#, tag)
+                    XCTAssertEqual(msg["reasoning_content"] as? String, #" here"}"#, tag)
+                    XCTAssertNil(msg["tool_calls"], tag)
+                }
+            }
+        }
+
+        // 2. After a pre-opened `<think>\n` block closes: bare-JSON answer containing
+        //    `"<think>"` must likewise stay in exact wire order (no reordering).
+        let preOpen = "<think>\n"
+        let afterPreOpen = "plan\n</think>\n" + payload
+        let model = ScriptedLanguageModel(
+            output: afterPreOpen, promptLength: 6 + preOpen.utf8.count, cacheMode: .simple)
+        let container = makeContainer(
+            model: model, format: .json, promptSuffix: preOpen,
+            reasoningConfig: QwenReasoningProtocol.qwen3)
+        let data = try await runChat(
+            bodyJSON: readFileRequestBodyTemplate(false),
+            container: container,
+            config: makeServerConfig(thinking: true))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let msg = try XCTUnwrap(((json["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any])
+        XCTAssertEqual(msg["reasoning_content"] as? String, "plan\n")
+        XCTAssertEqual(msg["content"] as? String, payload)
+        XCTAssertNil(msg["tool_calls"])
+    }
 }

@@ -3315,23 +3315,28 @@ private extension TokenLoopDisposition {
     }
 }
 
-/// Token decoder for non-framed chat formats that keeps thinking tags inline in `.chunk`
-/// while keeping thinking content out of `ToolCallProcessor` / `TextToolCallRecoveryScanner`.
+/// Token decoder used ONLY when a non-framed chat format starts inside a template-pre-opened
+/// thinking block (`enableThinking && thinkingPreOpened`).
 ///
-/// Keeping thinking inline preserves `ThinkingStateTracker`, `extractThinkingBlock`
-/// (including stripping a repeated `<think>` on pre-opened blocks), and client `stop`
-/// sequences that equal or span `</think>`. Shielding thinking spans from `ToolCallProcessor`
-/// prevents stray backticks or unclosed code fences inside pre-opened `<think>` or Gemma 4
-/// `<|channel>thought\n` blocks from swallowing a subsequent tool call. Inside thinking,
-/// a tool-call start marker (`<tool_call>` / `<|tool_call>`) only promotes to
-/// `ToolCallProcessor` when it forms a real end-of-turn tool call with no closing thinking
-/// delimiter — prose mentions and rehearsed calls before `</think>` stay in reasoning.
-struct InlineThinkingToolDecoder {
+/// While inside the pre-opened block, text bypasses `ToolCallProcessor` /
+/// `TextToolCallRecoveryScanner` and emits inline in `.chunk` — keeping stray backticks or
+/// unclosed code fences from swallowing a subsequent tool call while preserving
+/// `ThinkingStateTracker`, `extractThinkingBlock` (including stripping a repeated `<think>`),
+/// and client `stop` sequences that equal or span `</think>`.
+///
+/// Inside the pre-opened block, a framed native tool-call opener (`<tool_call>`,
+/// `<|tool_call>`, etc.) only promotes to `ToolCallProcessor` when it forms a real
+/// end-of-turn tool call with no closing thinking delimiter outside the frame; prose
+/// mentions are released immediately as reasoning, and a `</think>` / `<channel|>` inside
+/// an open tool-call argument never splits the call. Once the pre-opened block closes,
+/// all remaining text passes straight through to `ToolCallProcessor` with no further
+/// think-tag scanning (so opening `<think>` tags inside Mistral, Llama 3, or bare-JSON
+/// tool calls or bare-JSON answers are never intercepted or reordered).
+struct PreOpenedThinkingToolDecoder {
     private enum Phase {
-        case responding
-        case insideToolCall
         case thinking
         case thinkingImplicitCandidate
+        case passthrough
     }
 
     private enum OpenerCheck {
@@ -3343,6 +3348,7 @@ struct InlineThinkingToolDecoder {
     private enum CandidateInspection {
         case hold(completePrefixEnd: String.Index?, hasTrailingContent: Bool)
         case rejectUpTo(String.Index)
+        case closeThinkingAt(String.Index)
     }
 
     private static let maximumImplicitCandidateBytes = 65_536
@@ -3352,14 +3358,11 @@ struct InlineThinkingToolDecoder {
     private let format: ToolCallFormat
     private let parser: any ToolCallParser
     private let toolCallProcessor: ToolCallProcessor
-    private let enableThinking: Bool
-    private let nativeStartTag: String?
     private let nativeEndTag: String?
     private let implicitEndTag: String?
-    private let respondingTags: [String]
     private let thinkingTags: [String]
 
-    private var phase: Phase
+    private var phase: Phase = .thinking
     private var pending = ""
     private var candidate = ""
     private var lastToken: Int = 0
@@ -3369,10 +3372,7 @@ struct InlineThinkingToolDecoder {
         stopStrings: Set<String>,
         format: ToolCallFormat,
         tools: [[String: any Sendable]]?,
-        toolCallPolicy: ToolCallPolicy,
-        enableThinking: Bool,
-        thinkingPreOpened: Bool,
-        reasoningConfig: ReasoningConfig?
+        toolCallPolicy: ToolCallPolicy
     ) {
         self.detokenizer = tokenizer.makeStreamingDetokenizer()
         self.stopStringFilter = ModelStopStringFilter(stopStrings: stopStrings)
@@ -3381,20 +3381,10 @@ struct InlineThinkingToolDecoder {
         self.parser = parser
         self.toolCallProcessor = ToolCallProcessor(
             format: format, tools: tools, toolCallPolicy: toolCallPolicy)
-        self.enableThinking = enableThinking
         let hasFrame = parser.startTag != nil && parser.endTag != nil
-        self.nativeStartTag = hasFrame ? parser.startTag : nil
+        self.implicitEndTag = hasFrame ? parser.startTag : nil
         self.nativeEndTag = hasFrame ? parser.endTag : nil
-        if let startTag = self.nativeStartTag {
-            let allowsImplicit = reasoningConfig?.implicitEndDelimiters.contains(startTag)
-                ?? (startTag == "<tool_call>" || startTag == "<|tool_call>")
-            self.implicitEndTag = allowsImplicit ? startTag : nil
-        } else {
-            self.implicitEndTag = nil
-        }
-        self.respondingTags = ThinkingStateTracker.openTags + (self.nativeStartTag.map { [$0] } ?? [])
         self.thinkingTags = ThinkingStateTracker.closeTags + (self.implicitEndTag.map { [$0] } ?? [])
-        self.phase = (enableThinking && thinkingPreOpened) ? .thinking : .responding
     }
 
     mutating func onToken(
@@ -3440,117 +3430,24 @@ struct InlineThinkingToolDecoder {
         emit: (sending Generation) -> Bool
     ) -> TokenLoopDisposition {
         guard !text.isEmpty else { return .more }
-        guard enableThinking else {
-            return emitToolOutputs(toolCallProcessor.processChunkOutputs(text), emit: emit)
-        }
 
         switch phase {
+        case .passthrough:
+            return emitToolOutputs(toolCallProcessor.processChunkOutputs(text), emit: emit)
         case .thinkingImplicitCandidate:
             candidate += text
-        case .responding, .insideToolCall, .thinking:
+        case .thinking:
             pending += text
         }
 
         while true {
             switch phase {
-            case .responding:
+            case .passthrough:
                 guard !pending.isEmpty else { return .more }
-                let openRange = ThinkingStateTracker.firstRange(
-                    in: pending, of: ThinkingStateTracker.openTags)
-                let toolRange = nativeStartTag.flatMap { pending.range(of: $0) }
-
-                if let toolRange, openRange.map({ toolRange.lowerBound < $0.lowerBound }) ?? true {
-                    if toolRange.lowerBound > pending.startIndex {
-                        let before = String(pending[..<toolRange.lowerBound])
-                        let disp = emitToolOutputs(
-                            toolCallProcessor.processChunkOutputs(before), emit: emit)
-                        if !disp.shouldContinueLoop { return disp }
-                    }
-                    let toolSlice: String
-                    if let endTag = nativeEndTag,
-                       let endRange = pending.range(
-                           of: endTag, range: toolRange.upperBound..<pending.endIndex)
-                    {
-                        toolSlice = String(pending[toolRange.lowerBound..<endRange.upperBound])
-                        pending = String(pending[endRange.upperBound...])
-                    } else {
-                        toolSlice = String(pending[toolRange.lowerBound...])
-                        pending = ""
-                    }
-                    let outputs = toolCallProcessor.processChunkOutputs(toolSlice)
-                    let disp = emitToolOutputs(outputs, emit: emit)
-                    if !disp.shouldContinueLoop { return disp }
-                    let closedCall = outputs.contains {
-                        switch $0 {
-                        case .toolCall, .rejectedToolCall: true
-                        case .response: false
-                        }
-                    }
-                    if !closedCall {
-                        phase = .insideToolCall
-                    }
-                    continue
-                }
-
-                if let openRange {
-                    if openRange.lowerBound > pending.startIndex {
-                        let before = String(pending[..<openRange.lowerBound])
-                        let disp = emitToolOutputs(
-                            toolCallProcessor.processChunkOutputs(before), emit: emit)
-                        if !disp.shouldContinueLoop { return disp }
-                    }
-                    let matchedTag = pending[openRange]
-                    let canExtend = ThinkingStateTracker.openTags.contains {
-                        $0.count > matchedTag.count && $0.hasPrefix(matchedTag)
-                    }
-                    if openRange.upperBound == pending.endIndex, canExtend {
-                        pending = String(matchedTag)
-                        return .more
-                    }
-                    guard emit(.chunk(String(matchedTag), tokenId: lastToken)) else {
-                        return .cancelled
-                    }
-                    pending.removeSubrange(pending.startIndex..<openRange.upperBound)
-                    phase = .thinking
-                    continue
-                }
-
-                let holdLen = pendingStopPrefixLength(pending, stopSequences: respondingTags)
-                let emitCount = pending.count - holdLen
-                if emitCount > 0 {
-                    let split = pending.index(pending.startIndex, offsetBy: emitCount)
-                    let safe = String(pending[..<split])
-                    pending = String(pending[split...])
-                    let disp = emitToolOutputs(
-                        toolCallProcessor.processChunkOutputs(safe), emit: emit)
-                    if !disp.shouldContinueLoop { return disp }
-                }
-                return .more
-
-            case .insideToolCall:
-                guard !pending.isEmpty else { return .more }
-                let slice: String
-                if let endTag = nativeEndTag, let endRange = pending.range(of: endTag) {
-                    slice = String(pending[..<endRange.upperBound])
-                    pending = String(pending[endRange.upperBound...])
-                } else {
-                    slice = pending
-                    pending = ""
-                }
-                let outputs = toolCallProcessor.processChunkOutputs(slice)
-                let disp = emitToolOutputs(outputs, emit: emit)
-                if !disp.shouldContinueLoop { return disp }
-                let finished = outputs.contains {
-                    switch $0 {
-                    case .toolCall, .rejectedToolCall: true
-                    case .response(let r): !r.isEmpty
-                    }
-                }
-                if finished {
-                    phase = .responding
-                    continue
-                }
-                if pending.isEmpty { return .more }
+                let remaining = pending
+                pending = ""
+                return emitToolOutputs(
+                    toolCallProcessor.processChunkOutputs(remaining), emit: emit)
 
             case .thinking:
                 guard !pending.isEmpty else { return .more }
@@ -3564,7 +3461,7 @@ struct InlineThinkingToolDecoder {
                     let segment = String(pending[..<closeRange.upperBound])
                     pending.removeSubrange(pending.startIndex..<closeRange.upperBound)
                     guard emit(.chunk(segment, tokenId: lastToken)) else { return .cancelled }
-                    phase = .responding
+                    phase = .passthrough
                     continue
                 }
 
@@ -3594,18 +3491,7 @@ struct InlineThinkingToolDecoder {
                     phase = .thinking
                     continue
                 }
-                // 1. Explicit thinking close tag proves this span belonged to thinking.
-                if let closeRange = ThinkingStateTracker.firstRange(
-                    in: candidate, of: ThinkingStateTracker.closeTags)
-                {
-                    let thinkingText = String(candidate[..<closeRange.upperBound])
-                    pending = String(candidate[closeRange.upperBound...])
-                    candidate = ""
-                    guard emit(.chunk(thinkingText, tokenId: lastToken)) else { return .cancelled }
-                    phase = .responding
-                    continue
-                }
-                // 2. Bound candidate memory; advance past the leading start tag on fallback.
+                // 1. Bound candidate memory; advance past the leading start tag on fallback.
                 if candidate.utf8.count > Self.maximumImplicitCandidateBytes {
                     let advance = implicitEndTag.map { min($0.count, candidate.count) } ?? candidate.count
                     let split = candidate.index(candidate.startIndex, offsetBy: advance)
@@ -3616,10 +3502,19 @@ struct InlineThinkingToolDecoder {
                     phase = .thinking
                     continue
                 }
-                // 3. Classify prose mention / rehearsed call vs potential end-of-turn tool call.
+                // 2. Inspect frame structure BEFORE checking for thinking close tags so a
+                //    closing `</think>` / `<channel|>` inside tool-call arguments cannot
+                //    split an open tool call.
                 switch inspectImplicitCandidate(candidate) {
                 case .hold:
                     return .more
+                case .closeThinkingAt(let closeEnd):
+                    let thinkingText = String(candidate[..<closeEnd])
+                    pending = String(candidate[closeEnd...])
+                    candidate = ""
+                    guard emit(.chunk(thinkingText, tokenId: lastToken)) else { return .cancelled }
+                    phase = .passthrough
+                    continue
                 case .rejectUpTo(let split):
                     let prefix = String(candidate[..<split])
                     pending = String(candidate[split...])
@@ -3638,21 +3533,7 @@ struct InlineThinkingToolDecoder {
         emit: (sending Generation) -> Bool
     ) -> TokenLoopDisposition {
         switch phase {
-        case .responding:
-            if !pending.isEmpty {
-                let remaining = pending
-                pending = ""
-                if enableThinking, ThinkingStateTracker.openTags.contains(remaining) {
-                    guard emit(.chunk(remaining, tokenId: lastToken)) else { return .cancelled }
-                } else {
-                    let disp = emitToolOutputs(
-                        toolCallProcessor.processChunkOutputs(remaining), emit: emit)
-                    if !disp.shouldContinueLoop { return disp }
-                }
-            }
-            return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
-
-        case .insideToolCall:
+        case .passthrough:
             if !pending.isEmpty {
                 let remaining = pending
                 pending = ""
@@ -3683,6 +3564,12 @@ struct InlineThinkingToolDecoder {
                     return promoteImplicitToolCalls(buffered, emit: emit)
                 }
                 if let completeEnd {
+                    if let closeRange = ThinkingStateTracker.firstRange(
+                        in: buffered, of: ThinkingStateTracker.closeTags,
+                        range: completeEnd..<buffered.endIndex)
+                    {
+                        return closeThinkingAndFinish(buffered, upTo: closeRange.upperBound, emit: emit)
+                    }
                     let callsPart = String(buffered[..<completeEnd])
                     let tailPart = String(buffered[completeEnd...])
                     let disp = promoteImplicitToolCalls(callsPart, emit: emit)
@@ -3695,14 +3582,44 @@ struct InlineThinkingToolDecoder {
                 if parser.parse(content: buffered, tools: nil) != nil {
                     return promoteImplicitToolCalls(buffered, emit: emit)
                 }
+                if let closeRange = ThinkingStateTracker.firstRange(
+                    in: buffered, of: ThinkingStateTracker.closeTags)
+                {
+                    return closeThinkingAndFinish(buffered, upTo: closeRange.upperBound, emit: emit)
+                }
                 guard emit(.chunk(buffered, tokenId: lastToken)) else { return .cancelled }
                 return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
 
+            case .closeThinkingAt(let closeEnd):
+                return closeThinkingAndFinish(buffered, upTo: closeEnd, emit: emit)
+
             case .rejectUpTo:
+                if let closeRange = ThinkingStateTracker.firstRange(
+                    in: buffered, of: ThinkingStateTracker.closeTags)
+                {
+                    return closeThinkingAndFinish(buffered, upTo: closeRange.upperBound, emit: emit)
+                }
                 guard emit(.chunk(buffered, tokenId: lastToken)) else { return .cancelled }
                 return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
             }
         }
+    }
+
+    private mutating func closeThinkingAndFinish(
+        _ text: String,
+        upTo closeEnd: String.Index,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        let thinkingPart = String(text[..<closeEnd])
+        let afterClose = String(text[closeEnd...])
+        guard emit(.chunk(thinkingPart, tokenId: lastToken)) else { return .cancelled }
+        phase = .passthrough
+        if !afterClose.isEmpty {
+            let disp = emitToolOutputs(
+                toolCallProcessor.processChunkOutputs(afterClose), emit: emit)
+            if !disp.shouldContinueLoop { return disp }
+        }
+        return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
     }
 
     private mutating func promoteImplicitToolCalls(
@@ -3772,6 +3689,15 @@ struct InlineThinkingToolDecoder {
                 return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: false)
             }
             let rest = text[tokenStart...]
+
+            if let closeRange = ThinkingStateTracker.firstRange(
+                in: text, of: ThinkingStateTracker.closeTags,
+                range: tokenStart..<text.endIndex),
+               closeRange.lowerBound == tokenStart
+            {
+                return .closeThinkingAt(closeRange.upperBound)
+            }
+
             if rest.hasPrefix(startTag) {
                 let bodyStart = text.index(tokenStart, offsetBy: startTag.count)
                 switch checkToolCallOpener(text[bodyStart...]) {
@@ -3812,14 +3738,16 @@ struct InlineThinkingToolDecoder {
 
 /// Token-loop handler shared by DFlash and `chatGenerateStream`.
 ///
-/// Framed token protocols (`.gptOSS`, `.atem`, `.inkling`) delegate directly to
-/// `TextToolTokenLoopHandler(reasoning: nil)` so their native token framing stays intact.
-/// Plain text tool formats use `InlineThinkingToolDecoder`.
+/// Only engages `PreOpenedThinkingToolDecoder` when a non-framed text format starts inside a
+/// template-pre-opened thinking block (`enableThinking && thinkingPreOpened`). Every other
+/// request — framed protocols (`.gptOSS`, `.atem`, `.inkling`), non-thinking requests, and
+/// non-pre-opened requests (Mistral, Llama 3, bare JSON, self-opened `<think>`) — delegates
+/// directly to `TextToolTokenLoopHandler(reasoning: nil)`.
 struct ChatTokenLoopHandler: TokenLoopHandler {
     typealias Output = Generation
 
-    private var framedHandler: TextToolTokenLoopHandler?
-    private var textDecoder: InlineThinkingToolDecoder?
+    private var standardHandler: TextToolTokenLoopHandler?
+    private var preOpenedDecoder: PreOpenedThinkingToolDecoder?
 
     init(
         tokenizer: any MLXLMCommon.Tokenizer,
@@ -3830,9 +3758,18 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
         thinkingPreOpened: Bool = false
     ) {
         let format = configuration.toolCallFormat ?? .json
-        switch format {
-        case .gptOSS, .atem, .inkling:
-            self.framedHandler = TextToolTokenLoopHandler(
+        let isFramedProtocol = (format == .gptOSS || format == .atem || format == .inkling)
+        if enableThinking && thinkingPreOpened && !isFramedProtocol {
+            self.standardHandler = nil
+            self.preOpenedDecoder = PreOpenedThinkingToolDecoder(
+                tokenizer: tokenizer,
+                stopStrings: configuration.effectiveStopStrings,
+                format: format,
+                tools: tools,
+                toolCallPolicy: toolCallPolicy
+            )
+        } else {
+            self.standardHandler = TextToolTokenLoopHandler(
                 tokenizer: tokenizer,
                 stopStrings: configuration.effectiveStopStrings,
                 format: format,
@@ -3840,34 +3777,22 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
                 toolCallPolicy: toolCallPolicy,
                 reasoning: nil
             )
-            self.textDecoder = nil
-        default:
-            self.framedHandler = nil
-            self.textDecoder = InlineThinkingToolDecoder(
-                tokenizer: tokenizer,
-                stopStrings: configuration.effectiveStopStrings,
-                format: format,
-                tools: tools,
-                toolCallPolicy: toolCallPolicy,
-                enableThinking: enableThinking,
-                thinkingPreOpened: thinkingPreOpened,
-                reasoningConfig: configuration.reasoningConfig
-            )
+            self.preOpenedDecoder = nil
         }
     }
 
-    var additionalStopTokenIDs: Set<Int> { framedHandler?.additionalStopTokenIDs ?? [] }
-    var receivesStopTokens: Bool { framedHandler?.receivesStopTokens ?? false }
+    var additionalStopTokenIDs: Set<Int> { standardHandler?.additionalStopTokenIDs ?? [] }
+    var receivesStopTokens: Bool { standardHandler?.receivesStopTokens ?? false }
 
     mutating func onToken(
         _ token: Int,
         logProbabilities: DeferredTokenLogProbabilities?,
         emit: (sending Generation) -> Bool
     ) -> TokenLoopDisposition {
-        if framedHandler != nil {
-            return framedHandler!.onToken(token, logProbabilities: logProbabilities, emit: emit)
+        if standardHandler != nil {
+            return standardHandler!.onToken(token, logProbabilities: logProbabilities, emit: emit)
         }
-        return textDecoder!.onToken(token, emit: emit)
+        return preOpenedDecoder!.onToken(token, emit: emit)
     }
 
     mutating func onStopToken(
@@ -3875,8 +3800,8 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
         logProbabilities: DeferredTokenLogProbabilities?,
         emit: (sending Generation) -> Bool
     ) -> TokenLoopDisposition {
-        if framedHandler != nil {
-            return framedHandler!.onStopToken(token, logProbabilities: logProbabilities, emit: emit)
+        if standardHandler != nil {
+            return standardHandler!.onStopToken(token, logProbabilities: logProbabilities, emit: emit)
         }
         return .more
     }
@@ -3884,14 +3809,14 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
     mutating func onGenerationEnd(
         emit: (sending Generation) -> Bool
     ) -> TokenLoopDisposition {
-        if framedHandler != nil {
-            return framedHandler!.onGenerationEnd(emit: emit)
+        if standardHandler != nil {
+            return standardHandler!.onGenerationEnd(emit: emit)
         }
-        return textDecoder!.onGenerationEnd(emit: emit)
+        return preOpenedDecoder!.onGenerationEnd(emit: emit)
     }
 
     func infoEvent(_ info: GenerateCompletionInfo) -> Generation {
-        if let framedHandler { return framedHandler.infoEvent(info) }
+        if let standardHandler { return standardHandler.infoEvent(info) }
         return .info(info)
     }
 }

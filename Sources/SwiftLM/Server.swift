@@ -3817,8 +3817,9 @@ func handleChatStreaming(
         generationLoop: for await generation in stream {
             if stopped { break }
             switch generation {
-            case .chunk(let text, _):
-                completionTokenCount += 1
+            case .chunk(let text, let tokenId):
+                // Delimiters the reasoning adapter re-inlines carry no token id: they are not generated tokens.
+                if tokenId != syntheticDelimiterTokenId { completionTokenCount += 1 }
                 fullText += text
                 unscannedStopChars += text.count
                 // GPU yield: prevent Metal from starving macOS WindowServer
@@ -4073,9 +4074,10 @@ func handleChatNonStreaming(
     let stopWindow = stopScanWindow(stopSequences)
     generationLoop: for await generation in stream {
         switch generation {
-        case .chunk(let text, _):
+        case .chunk(let text, let tokenId):
             fullText += text
-            completionTokenCount += 1
+            // See the matching comment in `handleChatStreaming`: synthetic delimiters are not tokens.
+            if tokenId != syntheticDelimiterTokenId { completionTokenCount += 1 }
             // End generation at the first stop sequence, as the streaming path does. The
             // text is trimmed below either way; continuing only spends compute and bills
             // the client for tokens that are discarded. `.info` never arrives on this

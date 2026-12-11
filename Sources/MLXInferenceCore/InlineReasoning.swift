@@ -55,6 +55,12 @@ extension ModelContext {
 /// thinking by starting a tool call without closing the block. The opener is always written,
 /// including when the prompt already opened the block, so callers must not also treat the
 /// prompt as pre-opened. A stream that ends inside reasoning stays unclosed.
+/// Token ids on the chunks `reinliningReasoning` writes. The delimiters are not generated tokens
+/// (callers that count tokens skip `syntheticDelimiterTokenId`); reasoning text is, but the
+/// library's `.reasoning` event does not say which token it came from.
+public let syntheticDelimiterTokenId = -1
+public let reasoningTextTokenId = -2
+
 public func reinliningReasoning(
     _ stream: AsyncStream<Generation>, config: ReasoningConfig
 ) -> AsyncStream<Generation> {
@@ -67,13 +73,13 @@ public func reinliningReasoning(
             switch event {
             case .reasoning(let text):
                 if !inside {
-                    continuation.yield(.chunk(opener, tokenId: -1))
+                    continuation.yield(.chunk(opener, tokenId: syntheticDelimiterTokenId))
                     inside = true
                 }
-                continuation.yield(.chunk(text, tokenId: -1))
+                continuation.yield(.chunk(text, tokenId: reasoningTextTokenId))
             case .chunk, .toolCall, .rejectedToolCall:
                 if inside {
-                    continuation.yield(.chunk(closer, tokenId: -1))
+                    continuation.yield(.chunk(closer, tokenId: syntheticDelimiterTokenId))
                     inside = false
                 }
                 continuation.yield(event)

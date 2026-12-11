@@ -143,6 +143,7 @@ final class ChatToolForwardingTests: XCTestCase {
         var finishReason: String?
         var content = ""
         var reasoning = ""
+        var completionTokens = 0
     }
 
     private let thinkOn = #""chat_template_kwargs": {"enable_thinking": true},"#
@@ -212,6 +213,7 @@ final class ChatToolForwardingTests: XCTestCase {
         outcome.finishReason = choice["finish_reason"] as? String
         outcome.content = message["content"] as? String ?? ""
         outcome.reasoning = message["reasoning_content"] as? String ?? ""
+        outcome.completionTokens = (json["usage"] as? [String: Any])?["completion_tokens"] as? Int ?? 0
         for raw in message["tool_calls"] as? [[String: Any]] ?? [] {
             outcome.toolCalls.append(try call(try XCTUnwrap(raw["function"] as? [String: Any])))
         }
@@ -370,6 +372,9 @@ final class ChatToolForwardingTests: XCTestCase {
             body(stream: false, extra: thinkOn, stop: #""stop": ["</think>"],"#), container: container, stream: false)
         XCTAssertEqual(outcome.finishReason, "stop")
         XCTAssertFalse(outcome.content.contains("The answer."), "generation ended at the tag")
+        // The thought arrives as six reasoning events (the library joins " i" into one); the
+        // re-inlined `<think>` and `</think>` are not generated tokens and must not be counted.
+        XCTAssertEqual(outcome.completionTokens, 6)
     }
 
     func testAModelWithoutAReasoningProtocolIsUntouched() async throws {

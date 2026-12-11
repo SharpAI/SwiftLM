@@ -298,11 +298,10 @@ enum ModelProfiler {
         let modelType = config.modelType ?? "unknown"
         let isMoE = numExperts.map { $0 > 1 } ?? modelTypeImpliesMoE(modelType)
 
-        // Measure weight file sizes on disk (shallow single-directory stat, resolving HF Hub
-        // symlinks). Dense draft models (Fix #72) and local dense models rely on the exact
-        // on-disk byte count too; when no weight files exist yet this returns 0 and `plan()`
-        // falls back to `estimatedParamsB`.
-        let weightSize = measureWeightFiles(directory: modelDirectory)
+        // Only MoE weights are measured. A dense model reports 0, so `plan()` uses
+        // `estimatedParamsB`. The exact byte count moves Qwen3.5-4B with a DFlash draft into
+        // a CPU/GPU layer split on a 7 GB machine, which fails with a Metal GPU timeout.
+        let weightSize = isMoE ? measureWeightFiles(directory: modelDirectory) : 0
 
         let layerTypes = config.layerTypes ?? config.textConfig?.layerTypes
         var profile = ModelProfile(

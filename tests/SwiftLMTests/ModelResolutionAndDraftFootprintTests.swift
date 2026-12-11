@@ -210,9 +210,9 @@ final class ModelResolutionAndDraftFootprintTests: XCTestCase {
         XCTAssertNil(resolveModelDirectory(modelId: "models/org", searchRoots: [root]))
     }
 
-    // MARK: - Dense weight measurement & draft footprint accounting (Fix #72)
+    // MARK: - Dense weight measurement & draft footprint accounting
 
-    func testDenseModelMeasuresWeightFilesIncludingSymlinksAndIgnoresDanglingOrDirectories() throws {
+    func testWeightMeasurementFollowsSymlinksAndDenseProfileDoesNotUseIt() throws {
         let root = try mkdir("draft-hub")
         let modelRoot = root.appendingPathComponent("models--mlx-community--Qwen3.5-0.8B-4bit", isDirectory: true)
         let blobsDir = modelRoot.appendingPathComponent("blobs", isDirectory: true)
@@ -237,28 +237,29 @@ final class ModelResolutionAndDraftFootprintTests: XCTestCase {
         try FileManager.default.createDirectory(
             at: snapshot.appendingPathComponent("bogus.safetensors"), withIntermediateDirectories: true)
 
-        let footprint = resolveDraftFootprintBytes(
-            draftModel: "mlx-community/Qwen3.5-0.8B-4bit",
-            searchRoots: [root])
-        XCTAssertEqual(footprint, shard1Bytes + shard2Bytes)
+        XCTAssertEqual(
+            ModelProfiler.measureWeightFiles(directory: snapshot), shard1Bytes + shard2Bytes)
+        XCTAssertEqual(
+            resolveDraftFootprintBytes(
+                draftModel: "mlx-community/Qwen3.5-0.8B-4bit", searchRoots: [root]),
+            0)
 
         let profile = try XCTUnwrap(ModelProfiler.profile(
             modelDirectory: snapshot, modelId: "mlx-community/Qwen3.5-0.8B-4bit"))
         XCTAssertFalse(profile.isMoE)
-        XCTAssertEqual(profile.weightFileSizeBytes, shard1Bytes + shard2Bytes)
+        XCTAssertEqual(profile.weightFileSizeBytes, 0)
     }
 
-    func testDFlashDraftWeightsSafetensorsMeasuredAcrossMaterializedCache() throws {
+    func testDenseDFlashDraftIsNotReservedFromTheMemoryPlan() throws {
         let root = try mkdir("dflash-cache")
         let dflashDir = root.appendingPathComponent("models/z-lab/Qwen3.5-27B-DFlash", isDirectory: true)
         try writeConfig(in: dflashDir)
-        let expectedBytes = 123_456
-        try write(Data(repeating: 0x11, count: expectedBytes), to: dflashDir.appendingPathComponent("weights.safetensors"))
+        try write(Data(repeating: 0x11, count: 123_456), to: dflashDir.appendingPathComponent("weights.safetensors"))
 
         let footprint = resolveDraftFootprintBytes(
             draftModel: "z-lab/Qwen3.5-27B-DFlash",
             searchRoots: [root])
-        XCTAssertEqual(footprint, expectedBytes)
+        XCTAssertEqual(footprint, 0)
     }
 
     func testDenseModelWithoutWeightFilesStillFallsBackToEstimatedWeightInPlan() throws {

@@ -2785,6 +2785,10 @@ func handleChatCompletion(
     let seed = samplingSeed(chatReq.seed)
     generateParams.seed = seed
     if let seed { MLXRandom.seed(seed) }
+    // Disable cross-dialect recovery: it treats unformatted mentions of other dialects'
+    // markers (e.g. `[TOOL_CALLS]` in prose) as incomplete tool calls and drops the rest
+    // of the message. Schema typing and declared-tool authorization still apply.
+    generateParams.toolCallPolicy = chatToolCallPolicy
     let params = generateParams
 
     // ── Parse messages with multipart content support (for VLM images) ──
@@ -2915,13 +2919,15 @@ func handleChatCompletion(
     // the prompt tail detects this without hard-coding any particular template:
     // 32 tokens comfortably covers the trailing `<|im_start|>assistant\n<think>\n`
     // while keeping the decode negligible.
-    var thinkingPreOpened = false
+    let thinkingPreOpened: Bool
     if enableThinking {
         let tail = await container.tokenizer.decode(tokenIds: Array(promptTokens.suffix(32)), skipSpecialTokens: false)
         thinkingPreOpened = ThinkingStateTracker.opensUnclosedThinkingBlock(tail)
         if thinkingPreOpened {
             print("[SwiftLM] Chat template pre-opened the thinking block — parsing output as reasoning until the closing tag.")
         }
+    } else {
+        thinkingPreOpened = false
     }
 
     // llama-server style: announce prefill start
@@ -2948,17 +2954,18 @@ func handleChatCompletion(
         // Convert DFlashEvent stream to Generation stream with proper streaming detokenizer
         let dflashTokenizer = await container.tokenizer
         let dflashConfiguration = await container.configuration
-        // The token handler the standard path uses (`generate` in mlx-swift-lm builds the
-        // same one): it turns the model's tool-call protocol into `.toolCall` events and
-        // honours the model's stop strings. Reasoning stays nil here as on the standard
-        // path, since this server splits `<think>` out of the text itself.
-        let dflashHandler = TextToolTokenLoopHandler(
+        // The token handler the standard path uses (`chatGenerateStream` builds the same
+        // one): it turns the model's tool-call protocol into `.toolCall` events, shields
+        // inline thinking spans from `ToolCallProcessor` while preserving `<think>`/`</think>`
+        // tags for the server's stop checks and thinking splitters, and honours the model's
+        // stop strings.
+        let dflashHandler = makeChatTokenLoopHandler(
             tokenizer: dflashTokenizer,
-            stopStrings: dflashConfiguration.effectiveStopStrings,
-            format: dflashConfiguration.toolCallFormat ?? .json,
+            configuration: dflashConfiguration,
             tools: toolSpecs,
             toolCallPolicy: params.toolCallPolicy,
-            reasoning: nil)
+            enableThinking: enableThinking,
+            thinkingPreOpened: thinkingPreOpened)
         // The end-of-sequence set the standard path stops on. Without it DFlash ran
         // to max_tokens past `<|im_end|>` (#224). The handler may add ids of its own,
         // as it does in the standard loop.
@@ -2985,10 +2992,11 @@ func handleChatCompletion(
 
     // ── Cache-aware generation (standard path) ──
     let (stream, onPrefillDone) = try await container.perform { context -> (AsyncStream<Generation>, (() async -> Void)?) in
-        // Thinking stays inline: this server splits `<think>…</think>` out of `.chunk` text itself
-        // (`ThinkingStateTracker`) and maps it to `reasoning_content`. The thinking budget above
-        // still reads the real config from the container.
-        let context = context.withInlineReasoning
+        // Thinking stays inline: `chatGenerateStream` uses `ChatTokenLoopHandler` so
+        // non-framed thinking spans bypass `ToolCallProcessor` (preventing stray backticks
+        // inside pre-opened `<think>` from swallowing tool calls) while keeping `<think>` /
+        // `</think>` inline in `.chunk` for client stop sequences, `ThinkingStateTracker`,
+        // and `extractThinkingBlock`, and forwarding `tools` across all cache/draft/MTP paths.
         let cache = try context.model.newCache(parameters: params)
 
         // ── TurboQuant: enable 3-bit KV compression on every KVCacheSimple layer ──
@@ -3097,10 +3105,11 @@ func handleChatCompletion(
                 text: lmInput.text, promptTokens: promptTokens, boundary: boundary,
                 imStartId: imStartId, model: context.model, cache: cache, parameters: params,
                 state: state, promptCache: promptCache)
-            stream = try MLXLMCommon.generate(
+            stream = try chatGenerateStream(
                 input: LMInput(text: sliceText(lmInput.text, from: boundary)),
                 cache: cache, state: state, parameters: params, context: context,
-                components: genComponents)
+                components: genComponents, tools: toolSpecs,
+                enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
         } else if let boundary = rotatingBoundary {
             var start = await promptCache.restore(newTokens: promptTokens, into: cache) ?? 0
             if start >= promptLength {
@@ -3122,17 +3131,19 @@ func handleChatCompletion(
                 start = promptLength - 1
                 for layer in cache { layer.trim(1) }
             }
-            stream = try MLXLMCommon.generate(
+            stream = try chatGenerateStream(
                 input: LMInput(text: sliceText(lmInput.text, from: start)),
-                cache: cache, parameters: params, context: context, components: genComponents)
+                cache: cache, parameters: params, context: context, components: genComponents,
+                tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
         } else if let draftRef = draftModelRef {
             // Speculative decoding path: draft model generates candidates, main model verifies.
             // Bypass prompt cache to avoid draft/main KV drift on partial-match restores.
             print("[SwiftLM] Using speculative decoding (\(numDraftTokens) draft tokens/round)")
             print("[SwiftLM] Draft model type: \(type(of: draftRef.model))")
-            stream = try MLXLMCommon.generate(
+            stream = try chatGenerateStream(
                 input: lmInput, cache: cache, parameters: params, context: context,
-                draftModel: draftRef.model, numDraftTokens: numDraftTokens
+                draftModel: draftRef.model, numDraftTokens: numDraftTokens,
+                tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
             )
         } else if !skipPromptCache, let cachedCount = await promptCache.restore(newTokens: promptTokens, into: cache) {
             // Cache hit: KV state is pre-populated up to cachedCount tokens.
@@ -3148,26 +3159,32 @@ func handleChatCompletion(
             startIndex = try await snapshotPrompt(from: startIndex)
             let trimmedInput = LMInput(text: sliceText(lmInput.text, from: startIndex))
             if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
-                stream = try MLXLMCommon.generateMTP(
-                    input: trimmedInput, cache: cache, parameters: params, context: mtpCtx, numMTPTokens: config.numMtpTokens
+                stream = try chatGenerateStream(
+                    input: trimmedInput, cache: cache, parameters: params, context: mtpCtx,
+                    mtp: true, numMTPTokens: config.numMtpTokens,
+                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
                 )
             } else {
-                stream = try MLXLMCommon.generate(
+                stream = try chatGenerateStream(
                     input: trimmedInput, cache: cache, parameters: params, context: context,
-                    components: genComponents
+                    components: genComponents, tools: toolSpecs,
+                    enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
                 )
             }
         } else {
             // Cache miss: process the full prompt.
             if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
-                stream = try MLXLMCommon.generateMTP(
-                    input: lmInput, cache: cache, parameters: params, context: mtpCtx, numMTPTokens: config.numMtpTokens
+                stream = try chatGenerateStream(
+                    input: lmInput, cache: cache, parameters: params, context: mtpCtx,
+                    mtp: true, numMTPTokens: config.numMtpTokens,
+                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
                 )
             } else {
                 let start = try await snapshotPrompt(from: 0)
-                stream = try MLXLMCommon.generate(
+                stream = try chatGenerateStream(
                     input: start == 0 ? lmInput : LMInput(text: sliceText(lmInput.text, from: start)),
-                    cache: cache, parameters: params, context: context, components: genComponents
+                    cache: cache, parameters: params, context: context, components: genComponents,
+                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
                 )
             }
         }
@@ -3242,6 +3259,677 @@ func handleChatCompletion(
             )
         }
     }
+}
+
+/// Policy applied to every `/v1/chat/completions` generation path (standard, cache,
+/// speculative, MTP, and DFlash). Keeps native schema-typed parsing and declared-tool
+/// authorization while disabling cross-dialect recovery so unformatted prose mentions of
+/// another dialect's marker (such as `[TOOL_CALLS]`) are not dropped as incomplete calls.
+let chatToolCallPolicy = ToolCallPolicy(recovery: .disabled)
+
+/// Incremental filter for model-configured stop strings (such as `<|im_end|>`),
+/// retaining only a proper-prefix tail so partial stop strings never leak downstream.
+private struct ModelStopStringFilter {
+    private let stopStrings: [String]
+    private var buffer = ""
+    private(set) var isStopped = false
+
+    init(stopStrings: Set<String>) {
+        self.stopStrings = stopStrings.filter { !$0.isEmpty }.sorted {
+            $0.count == $1.count ? $0 < $1 : $0.count > $1.count
+        }
+    }
+
+    var isEnabled: Bool { !stopStrings.isEmpty }
+
+    mutating func process(_ chunk: String) -> (text: String?, stopped: Bool) {
+        guard !isStopped else { return (nil, true) }
+        guard isEnabled else { return (chunk.isEmpty ? nil : chunk, false) }
+        buffer += chunk
+        if let (prefix, _) = checkStopSequences(buffer, stopSequences: stopStrings) {
+            buffer = ""
+            isStopped = true
+            return (prefix.isEmpty ? nil : prefix, true)
+        }
+        let holdLength = pendingStopPrefixLength(buffer, stopSequences: stopStrings)
+        let emitCount = buffer.count - holdLength
+        guard emitCount > 0 else { return (nil, false) }
+        let splitIndex = buffer.index(buffer.startIndex, offsetBy: emitCount)
+        let emitted = String(buffer[..<splitIndex])
+        buffer = String(buffer[splitIndex...])
+        return (emitted.isEmpty ? nil : emitted, false)
+    }
+
+    mutating func finish() -> String? {
+        guard isEnabled, !isStopped, !buffer.isEmpty else { return nil }
+        let remaining = buffer
+        buffer = ""
+        return remaining
+    }
+}
+
+private extension TokenLoopDisposition {
+    var shouldContinueLoop: Bool {
+        if case .more = self { return true }
+        return false
+    }
+}
+
+/// Token decoder used ONLY when a non-framed chat format starts inside a template-pre-opened
+/// thinking block (`enableThinking && thinkingPreOpened`).
+///
+/// While inside the pre-opened block, text bypasses `ToolCallProcessor` /
+/// `TextToolCallRecoveryScanner` and emits inline in `.chunk` — keeping stray backticks or
+/// unclosed code fences from swallowing a subsequent tool call while preserving
+/// `ThinkingStateTracker`, `extractThinkingBlock` (including stripping a repeated `<think>`),
+/// and client `stop` sequences that equal or span `</think>`.
+///
+/// Inside the pre-opened block, a framed native tool-call opener (`<tool_call>`,
+/// `<|tool_call>`, etc.) only promotes to `ToolCallProcessor` when it forms a real
+/// end-of-turn tool call with no closing thinking delimiter outside the frame; prose
+/// mentions are released immediately as reasoning, and a `</think>` / `<channel|>` inside
+/// an open tool-call argument never splits the call. Once the pre-opened block closes,
+/// all remaining text passes straight through to `ToolCallProcessor` with no further
+/// think-tag scanning (so opening `<think>` tags inside Mistral, Llama 3, or bare-JSON
+/// tool calls or bare-JSON answers are never intercepted or reordered).
+struct PreOpenedThinkingToolDecoder {
+    private enum Phase {
+        case thinking
+        case thinkingImplicitCandidate
+        case passthrough
+    }
+
+    private enum OpenerCheck {
+        case matchesOpener
+        case needMore
+        case notACall
+    }
+
+    private enum CandidateInspection {
+        case hold(completePrefixEnd: String.Index?, hasTrailingContent: Bool)
+        case rejectUpTo(String.Index)
+        case closeThinkingAt(String.Index)
+    }
+
+    private static let maximumImplicitCandidateBytes = 65_536
+
+    private var detokenizer: any StreamingDetokenizer
+    private var stopStringFilter: ModelStopStringFilter
+    private let format: ToolCallFormat
+    private let parser: any ToolCallParser
+    private let toolCallProcessor: ToolCallProcessor
+    private let nativeEndTag: String?
+    private let implicitEndTag: String?
+    private let thinkingTags: [String]
+
+    private var phase: Phase = .thinking
+    private var pending = ""
+    private var candidate = ""
+    private var lastToken: Int = 0
+
+    init(
+        tokenizer: any MLXLMCommon.Tokenizer,
+        stopStrings: Set<String>,
+        format: ToolCallFormat,
+        tools: [[String: any Sendable]]?,
+        toolCallPolicy: ToolCallPolicy
+    ) {
+        self.detokenizer = tokenizer.makeStreamingDetokenizer()
+        self.stopStringFilter = ModelStopStringFilter(stopStrings: stopStrings)
+        self.format = format
+        let parser = format.createParser()
+        self.parser = parser
+        self.toolCallProcessor = ToolCallProcessor(
+            format: format, tools: tools, toolCallPolicy: toolCallPolicy)
+        let hasFrame = parser.startTag != nil && parser.endTag != nil
+        self.implicitEndTag = hasFrame ? parser.startTag : nil
+        self.nativeEndTag = hasFrame ? parser.endTag : nil
+        self.thinkingTags = ThinkingStateTracker.closeTags + (self.implicitEndTag.map { [$0] } ?? [])
+    }
+
+    mutating func onToken(
+        _ token: Int,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        lastToken = token
+        detokenizer.append(token: token)
+        guard let chunk = detokenizer.next() else { return .more }
+        return processText(chunk, emit: emit)
+    }
+
+    mutating func onGenerationEnd(
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        if !stopStringFilter.isStopped {
+            if let text = detokenizer.finish() {
+                let disp = processText(text, emit: emit)
+                if case .cancelled = disp { return .cancelled }
+            }
+            if let text = stopStringFilter.finish() {
+                let disp = route(text, emit: emit)
+                if case .cancelled = disp { return .cancelled }
+            }
+        }
+        return finishState(emit: emit)
+    }
+
+    private mutating func processText(
+        _ chunk: String,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        let result = stopStringFilter.process(chunk)
+        if let text = result.text {
+            let disp = route(text, emit: emit)
+            if !disp.shouldContinueLoop { return disp }
+        }
+        return result.stopped ? .stop : .more
+    }
+
+    private mutating func route(
+        _ text: String,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        guard !text.isEmpty else { return .more }
+
+        switch phase {
+        case .passthrough:
+            return emitToolOutputs(toolCallProcessor.processChunkOutputs(text), emit: emit)
+        case .thinkingImplicitCandidate:
+            candidate += text
+        case .thinking:
+            pending += text
+        }
+
+        while true {
+            switch phase {
+            case .passthrough:
+                guard !pending.isEmpty else { return .more }
+                let remaining = pending
+                pending = ""
+                return emitToolOutputs(
+                    toolCallProcessor.processChunkOutputs(remaining), emit: emit)
+
+            case .thinking:
+                guard !pending.isEmpty else { return .more }
+                let closeRange = ThinkingStateTracker.firstRange(
+                    in: pending, of: ThinkingStateTracker.closeTags)
+                let implicitRange = implicitEndTag.flatMap { pending.range(of: $0) }
+
+                if let closeRange,
+                   implicitRange.map({ closeRange.lowerBound <= $0.lowerBound }) ?? true
+                {
+                    let segment = String(pending[..<closeRange.upperBound])
+                    pending.removeSubrange(pending.startIndex..<closeRange.upperBound)
+                    guard emit(.chunk(segment, tokenId: lastToken)) else { return .cancelled }
+                    phase = .passthrough
+                    continue
+                }
+
+                if let implicitRange {
+                    if implicitRange.lowerBound > pending.startIndex {
+                        let before = String(pending[..<implicitRange.lowerBound])
+                        guard emit(.chunk(before, tokenId: lastToken)) else { return .cancelled }
+                    }
+                    candidate = String(pending[implicitRange.lowerBound...])
+                    pending = ""
+                    phase = .thinkingImplicitCandidate
+                    continue
+                }
+
+                let holdLen = pendingStopPrefixLength(pending, stopSequences: thinkingTags)
+                let emitCount = pending.count - holdLen
+                if emitCount > 0 {
+                    let split = pending.index(pending.startIndex, offsetBy: emitCount)
+                    let safe = String(pending[..<split])
+                    pending = String(pending[split...])
+                    guard emit(.chunk(safe, tokenId: lastToken)) else { return .cancelled }
+                }
+                return .more
+
+            case .thinkingImplicitCandidate:
+                guard !candidate.isEmpty else {
+                    phase = .thinking
+                    continue
+                }
+                // 1. Bound candidate memory; advance past the leading start tag on fallback.
+                if candidate.utf8.count > Self.maximumImplicitCandidateBytes {
+                    let advance = implicitEndTag.map { min($0.count, candidate.count) } ?? candidate.count
+                    let split = candidate.index(candidate.startIndex, offsetBy: advance)
+                    let prefix = String(candidate[..<split])
+                    pending = String(candidate[split...])
+                    candidate = ""
+                    guard emit(.chunk(prefix, tokenId: lastToken)) else { return .cancelled }
+                    phase = .thinking
+                    continue
+                }
+                // 2. Inspect frame structure BEFORE checking for thinking close tags so a
+                //    closing `</think>` / `<channel|>` inside tool-call arguments cannot
+                //    split an open tool call.
+                switch inspectImplicitCandidate(candidate) {
+                case .hold:
+                    return .more
+                case .closeThinkingAt(let closeEnd):
+                    let thinkingText = String(candidate[..<closeEnd])
+                    pending = String(candidate[closeEnd...])
+                    candidate = ""
+                    guard emit(.chunk(thinkingText, tokenId: lastToken)) else { return .cancelled }
+                    phase = .passthrough
+                    continue
+                case .rejectUpTo(let split):
+                    let prefix = String(candidate[..<split])
+                    pending = String(candidate[split...])
+                    candidate = ""
+                    if !prefix.isEmpty {
+                        guard emit(.chunk(prefix, tokenId: lastToken)) else { return .cancelled }
+                    }
+                    phase = .thinking
+                    continue
+                }
+            }
+        }
+    }
+
+    private mutating func finishState(
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        switch phase {
+        case .passthrough:
+            if !pending.isEmpty {
+                let remaining = pending
+                pending = ""
+                let disp = emitToolOutputs(
+                    toolCallProcessor.processChunkOutputs(remaining), emit: emit)
+                if !disp.shouldContinueLoop { return disp }
+            }
+            return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+
+        case .thinking:
+            if !pending.isEmpty {
+                let remaining = pending
+                pending = ""
+                guard emit(.chunk(remaining, tokenId: lastToken)) else { return .cancelled }
+            }
+            return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+
+        case .thinkingImplicitCandidate:
+            let buffered = candidate
+            candidate = ""
+            phase = .thinking
+            guard !buffered.isEmpty else {
+                return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+            }
+            switch inspectImplicitCandidate(buffered) {
+            case .hold(let completeEnd, let hasTrailing):
+                if let completeEnd, !hasTrailing {
+                    return promoteImplicitToolCalls(buffered, emit: emit)
+                }
+                if let completeEnd {
+                    if let closeRange = ThinkingStateTracker.firstRange(
+                        in: buffered, of: ThinkingStateTracker.closeTags,
+                        range: completeEnd..<buffered.endIndex)
+                    {
+                        return closeThinkingAndFinish(buffered, upTo: closeRange.upperBound, emit: emit)
+                    }
+                    let callsPart = String(buffered[..<completeEnd])
+                    let tailPart = String(buffered[completeEnd...])
+                    let disp = promoteImplicitToolCalls(callsPart, emit: emit)
+                    if !disp.shouldContinueLoop { return disp }
+                    if !tailPart.isEmpty {
+                        guard emit(.chunk(tailPart, tokenId: lastToken)) else { return .cancelled }
+                    }
+                    return .more
+                }
+                if parser.parse(content: buffered, tools: nil) != nil {
+                    return promoteImplicitToolCalls(buffered, emit: emit)
+                }
+                if let closeRange = ThinkingStateTracker.firstRange(
+                    in: buffered, of: ThinkingStateTracker.closeTags)
+                {
+                    return closeThinkingAndFinish(buffered, upTo: closeRange.upperBound, emit: emit)
+                }
+                guard emit(.chunk(buffered, tokenId: lastToken)) else { return .cancelled }
+                return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+
+            case .closeThinkingAt(let closeEnd):
+                return closeThinkingAndFinish(buffered, upTo: closeEnd, emit: emit)
+
+            case .rejectUpTo:
+                if let closeRange = ThinkingStateTracker.firstRange(
+                    in: buffered, of: ThinkingStateTracker.closeTags)
+                {
+                    return closeThinkingAndFinish(buffered, upTo: closeRange.upperBound, emit: emit)
+                }
+                guard emit(.chunk(buffered, tokenId: lastToken)) else { return .cancelled }
+                return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+            }
+        }
+    }
+
+    private mutating func closeThinkingAndFinish(
+        _ text: String,
+        upTo closeEnd: String.Index,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        let thinkingPart = String(text[..<closeEnd])
+        let afterClose = String(text[closeEnd...])
+        guard emit(.chunk(thinkingPart, tokenId: lastToken)) else { return .cancelled }
+        phase = .passthrough
+        if !afterClose.isEmpty {
+            let disp = emitToolOutputs(
+                toolCallProcessor.processChunkOutputs(afterClose), emit: emit)
+            if !disp.shouldContinueLoop { return disp }
+        }
+        return emitToolOutputs(toolCallProcessor.processEOSOutputs(), emit: emit)
+    }
+
+    private mutating func promoteImplicitToolCalls(
+        _ text: String,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        let disp1 = emitToolOutputs(
+            toolCallProcessor.processChunkOutputs(text),
+            dropWhitespaceOnlyResponse: true, emit: emit)
+        if !disp1.shouldContinueLoop { return disp1 }
+        return emitToolOutputs(
+            toolCallProcessor.processEOSOutputs(),
+            dropWhitespaceOnlyResponse: true, emit: emit)
+    }
+
+    private func emitToolOutputs(
+        _ outputs: [ToolCallProcessor.Output],
+        dropWhitespaceOnlyResponse: Bool = false,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        for output in outputs {
+            switch output {
+            case .response(let response):
+                guard !response.isEmpty else { continue }
+                if dropWhitespaceOnlyResponse, response.allSatisfy(\.isWhitespace) { continue }
+                guard emit(.chunk(response, tokenId: lastToken)) else { return .cancelled }
+            case .toolCall(let call):
+                guard emit(.toolCall(call)) else { return .cancelled }
+            case .rejectedToolCall(let rejection):
+                guard emit(.rejectedToolCall(rejection)) else { return .cancelled }
+            }
+        }
+        return .more
+    }
+
+    private func checkToolCallOpener(_ body: Substring) -> OpenerCheck {
+        let trimmed = body.drop(while: \.isWhitespace)
+        guard !trimmed.isEmpty else { return .needMore }
+        switch format {
+        case .qwen35:
+            if trimmed.hasPrefix("<function=") || trimmed.hasPrefix("{") { return .matchesOpener }
+            return "<function=".hasPrefix(trimmed) ? .needMore : .notACall
+        case .xmlFunction:
+            if trimmed.hasPrefix("<function=") { return .matchesOpener }
+            return "<function=".hasPrefix(trimmed) ? .needMore : .notACall
+        case .json:
+            return trimmed.hasPrefix("{") ? .matchesOpener : .notACall
+        case .gemma4, .gemma:
+            if trimmed.hasPrefix("call:") { return .matchesOpener }
+            return "call:".hasPrefix(trimmed) ? .needMore : .notACall
+        case .lfm2:
+            return trimmed.hasPrefix("[") ? .matchesOpener : .notACall
+        default:
+            return .matchesOpener
+        }
+    }
+
+    private func inspectImplicitCandidate(_ text: String) -> CandidateInspection {
+        guard let startTag = implicitEndTag, let endTag = nativeEndTag else {
+            return .rejectUpTo(text.endIndex)
+        }
+        var cursor = text.startIndex
+        var completePrefixEnd: String.Index? = nil
+
+        while cursor < text.endIndex {
+            guard let tokenStart = text[cursor...].firstIndex(where: { !$0.isWhitespace }) else {
+                return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: false)
+            }
+            let rest = text[tokenStart...]
+
+            if let closeRange = ThinkingStateTracker.firstRange(
+                in: text, of: ThinkingStateTracker.closeTags,
+                range: tokenStart..<text.endIndex),
+               closeRange.lowerBound == tokenStart
+            {
+                return .closeThinkingAt(closeRange.upperBound)
+            }
+
+            if rest.hasPrefix(startTag) {
+                let bodyStart = text.index(tokenStart, offsetBy: startTag.count)
+                switch checkToolCallOpener(text[bodyStart...]) {
+                case .notACall:
+                    return .rejectUpTo(bodyStart)
+                case .needMore:
+                    return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: true)
+                case .matchesOpener:
+                    var searchFrom = bodyStart
+                    var matchedEnd: String.Index? = nil
+                    while let endRange = text.range(of: endTag, range: searchFrom..<text.endIndex) {
+                        let frame = String(text[tokenStart..<endRange.upperBound])
+                        if parser.parse(content: frame, tools: nil) != nil {
+                            matchedEnd = endRange.upperBound
+                            break
+                        }
+                        searchFrom = endRange.upperBound
+                    }
+                    guard let frameEnd = matchedEnd else {
+                        return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: true)
+                    }
+                    completePrefixEnd = frameEnd
+                    cursor = frameEnd
+                }
+            } else {
+                if completePrefixEnd != nil,
+                   startTag.hasPrefix(rest)
+                       || ThinkingStateTracker.closeTags.contains(where: { $0.hasPrefix(rest) })
+                {
+                    return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: true)
+                }
+                return .rejectUpTo(tokenStart)
+            }
+        }
+        return .hold(completePrefixEnd: completePrefixEnd, hasTrailingContent: false)
+    }
+}
+
+/// Token-loop handler shared by DFlash and `chatGenerateStream`.
+///
+/// Only engages `PreOpenedThinkingToolDecoder` when a non-framed text format starts inside a
+/// template-pre-opened thinking block (`enableThinking && thinkingPreOpened`). Every other
+/// request — framed protocols (`.gptOSS`, `.atem`, `.inkling`), non-thinking requests, and
+/// non-pre-opened requests (Mistral, Llama 3, bare JSON, self-opened `<think>`) — delegates
+/// directly to `TextToolTokenLoopHandler(reasoning: nil)`.
+struct ChatTokenLoopHandler: TokenLoopHandler {
+    typealias Output = Generation
+
+    private var standardHandler: TextToolTokenLoopHandler?
+    private var preOpenedDecoder: PreOpenedThinkingToolDecoder?
+
+    init(
+        tokenizer: any MLXLMCommon.Tokenizer,
+        configuration: ModelConfiguration,
+        tools: [[String: any Sendable]]?,
+        toolCallPolicy: ToolCallPolicy = chatToolCallPolicy,
+        enableThinking: Bool = false,
+        thinkingPreOpened: Bool = false
+    ) {
+        let format = configuration.toolCallFormat ?? .json
+        let isFramedProtocol = (format == .gptOSS || format == .atem || format == .inkling)
+        if enableThinking && thinkingPreOpened && !isFramedProtocol {
+            self.standardHandler = nil
+            self.preOpenedDecoder = PreOpenedThinkingToolDecoder(
+                tokenizer: tokenizer,
+                stopStrings: configuration.effectiveStopStrings,
+                format: format,
+                tools: tools,
+                toolCallPolicy: toolCallPolicy
+            )
+        } else {
+            self.standardHandler = TextToolTokenLoopHandler(
+                tokenizer: tokenizer,
+                stopStrings: configuration.effectiveStopStrings,
+                format: format,
+                tools: tools,
+                toolCallPolicy: toolCallPolicy,
+                reasoning: nil
+            )
+            self.preOpenedDecoder = nil
+        }
+    }
+
+    var additionalStopTokenIDs: Set<Int> { standardHandler?.additionalStopTokenIDs ?? [] }
+    var receivesStopTokens: Bool { standardHandler?.receivesStopTokens ?? false }
+
+    mutating func onToken(
+        _ token: Int,
+        logProbabilities: DeferredTokenLogProbabilities?,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        if standardHandler != nil {
+            return standardHandler!.onToken(token, logProbabilities: logProbabilities, emit: emit)
+        }
+        return preOpenedDecoder!.onToken(token, emit: emit)
+    }
+
+    mutating func onStopToken(
+        _ token: Int,
+        logProbabilities: DeferredTokenLogProbabilities?,
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        if standardHandler != nil {
+            return standardHandler!.onStopToken(token, logProbabilities: logProbabilities, emit: emit)
+        }
+        return .more
+    }
+
+    mutating func onGenerationEnd(
+        emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        if standardHandler != nil {
+            return standardHandler!.onGenerationEnd(emit: emit)
+        }
+        return preOpenedDecoder!.onGenerationEnd(emit: emit)
+    }
+
+    func infoEvent(_ info: GenerateCompletionInfo) -> Generation {
+        if let standardHandler { return standardHandler.infoEvent(info) }
+        return .info(info)
+    }
+}
+
+/// Builds the `ChatTokenLoopHandler` shared by DFlash and `chatGenerateStream`.
+func makeChatTokenLoopHandler(
+    tokenizer: any MLXLMCommon.Tokenizer,
+    configuration: ModelConfiguration,
+    tools: [[String: any Sendable]]?,
+    toolCallPolicy: ToolCallPolicy = chatToolCallPolicy,
+    enableThinking: Bool = false,
+    thinkingPreOpened: Bool = false
+) -> ChatTokenLoopHandler {
+    ChatTokenLoopHandler(
+        tokenizer: tokenizer,
+        configuration: configuration,
+        tools: tools,
+        toolCallPolicy: toolCallPolicy,
+        enableThinking: enableThinking,
+        thinkingPreOpened: thinkingPreOpened
+    )
+}
+
+/// Builds a `Generation` stream for chat completions using the same `ChatTokenLoopHandler`
+/// configuration across standard, block-diffusion, speculative-draft, and MTP paths, carrying
+/// `tools` and the caller-resolved inline thinking state across prompt-cache slices.
+func chatGenerateStream(
+    input: LMInput,
+    cache: [KVCache]? = nil,
+    state: LMOutput.State? = nil,
+    parameters: GenerateParameters,
+    context: ModelContext,
+    components: GenerationComponents = .init(),
+    draftModel: (any LanguageModel)? = nil,
+    numDraftTokens: Int = 2,
+    mtp: Bool = false,
+    numMTPTokens: Int = 1,
+    tools: [[String: any Sendable]]? = nil,
+    enableThinking: Bool = false,
+    thinkingPreOpened: Bool = false
+) throws -> AsyncStream<Generation> {
+    let iterator: any TokenIteratorProtocol
+    if let draftModel {
+        if context.model.capabilities.contains(.blockDiffusion)
+            || draftModel.capabilities.contains(.blockDiffusion)
+        {
+            throw GenerateError.unsupportedSpeculativeDecoding(
+                String(describing: type(of: context.model)))
+        }
+        if let mtpModel = draftModel as? DualModelMTP {
+            mtpModel.mainModelRef = context.model as? any BaseLanguageModel
+            iterator = try MTPTokenIterator(
+                input: input,
+                model: mtpModel,
+                cache: cache,
+                parameters: parameters,
+                numMTPTokens: numDraftTokens
+            )
+        } else {
+            iterator = try SpeculativeTokenIterator(
+                input: input,
+                mainModel: context.model,
+                draftModel: draftModel,
+                mainCache: cache,
+                draftCache: nil,
+                mainState: state,
+                parameters: parameters,
+                numDraftTokens: numDraftTokens,
+                components: components
+            )
+        }
+    } else if mtp, let mtpModel = context.model as? (any MTPLanguageModel) {
+        iterator = try MTPTokenIterator(
+            input: input,
+            model: mtpModel,
+            cache: cache,
+            parameters: parameters,
+            numMTPTokens: numMTPTokens
+        )
+    } else if let diffusionModel = context.model as? (any BlockDiffusionLanguageModel) {
+        iterator = try BlockDiffusionTokenIterator(
+            input: input,
+            model: diffusionModel,
+            cache: cache,
+            parameters: parameters,
+            components: components
+        )
+    } else {
+        iterator = try TokenIterator(
+            input: input,
+            model: context.model,
+            cache: cache,
+            state: state,
+            parameters: parameters,
+            components: components
+        )
+    }
+    let handler = makeChatTokenLoopHandler(
+        tokenizer: context.tokenizer,
+        configuration: context.configuration,
+        tools: tools,
+        toolCallPolicy: parameters.toolCallPolicy,
+        enableThinking: enableThinking,
+        thinkingPreOpened: thinkingPreOpened
+    )
+    let (stream, _) = generateLoopTask(
+        promptTokenCount: input.text.tokens.size,
+        modelConfiguration: context.configuration,
+        tokenizer: context.tokenizer,
+        iterator: iterator,
+        handler: handler
+    )
+    return stream
 }
 
 // ── Thinking State Tracker ────────────────────────────────────────────────────
@@ -5312,6 +6000,7 @@ struct ChatCompletionRequest: Decodable {
     struct Message: Decodable {
         let role: String
         let content: MessageContent?
+        let name: String?
         let tool_calls: [ToolCallResponse]?
         let tool_call_id: String?
 
@@ -5414,7 +6103,7 @@ struct ChatCompletionRequest: Decodable {
                 }
                 return .assistant(text, images: imgs, toolCalls: formattedToolCalls)
             case "tool":
-                return .tool(text, id: tool_call_id)
+                return .tool(text, id: tool_call_id, name: name)
             default:
                 return .user(text, images: imgs, audios: aud)
             }

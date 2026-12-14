@@ -2640,8 +2640,8 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
                 case .prefill(let count, let prefillUs):
                     promptTokenCount = count
                     prefillSeconds = prefillUs / 1_000_000.0
-                case .prefillProgress:
-                    break
+                case .prefillProgress(let tokensProcessed, let tokensTotal):
+                    forwardPrefillProgress(tokensProcessed, tokensTotal)
                 case .token(let tokenID, let generatedTokens, _, _):
                     generated = generatedTokens
                     // A stop id ends the generation whatever the handler answers, as on the

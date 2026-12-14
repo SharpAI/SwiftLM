@@ -503,13 +503,14 @@ public enum DFlashRuntime {
 
         // Precompute stop token set for O(1) lookup
         let stopTokenSet = Set(stopTokenIDs)
+        let firstIsStop = stopTokenSet.contains(firstTokenID)
 
         // Prefetch state: the draft for the NEXT cycle can be overlapped
         // with the current cycle's rollback.
         var prefetchedDraft: MLXArray?
         var prefetchedBlockLen: Int?
 
-        while generatedTokenIDs.count < maxNewTokens {
+        while !firstIsStop && generatedTokenIDs.count < maxNewTokens {
             // The consumer may be gone (stop sequence hit, client disconnected): the
             // wrapper task is cancelled, and this loop must stop computing, not just
             // stop yielding (#224).
@@ -527,6 +528,8 @@ public enum DFlashRuntime {
                     prefetchedDraft = nil
                     prefetchedBlockLen = nil
                 } else {
+                    prefetchedDraft = nil
+                    prefetchedBlockLen = nil
                     let draftStart = Int(DispatchTime.now().uptimeNanoseconds)
                     drafted = draftBackend.draftGreedy(
                         targetModel: targetModel,
@@ -607,13 +610,51 @@ public enum DFlashRuntime {
 
             let commitCount = 1 + acceptanceLen
             let committedSegment = verifyTokenIDs[..<(commitCount)]
+            let committedIDs = committedSegment.asArray(Int.self)
 
             let stagedFirstNext = posterior[acceptanceLen ..< (acceptanceLen + 1)]
 
+            // Decide which committed tokens will actually be emitted this cycle before
+            // sizing the next prefetch. Cycle 1 skips index 0 (`firstTokenID` was already
+            // appended after prefill); double-counting it made Cycle 1 prefetch with
+            // `blockLen - 1`, miss Cycle 2's cache check, and re-run `draftGreedy` on the
+            // same `committedHidden` (double-appending to `draftCache`). Stopping at the
+            // first stop token here also keeps post-stop tokens out of emission/summary
+            // and skips wasted prefetch passes.
+            let wasFirstTokenYielded = firstTokenYielded
+            let emitStart = wasFirstTokenYielded ? 1 : 0
+            let maxEmittable = max(0, maxNewTokens - generatedTokenIDs.count)
+            var tokensToEmit: [Int] = []
+            var hitStop = false
+            if emitStart < committedIDs.count && maxEmittable > 0 {
+                tokensToEmit.reserveCapacity(min(committedIDs.count - emitStart, maxEmittable))
+                for tokenID in committedIDs[emitStart...] {
+                    tokensToEmit.append(tokenID)
+                    if stopTokenSet.contains(tokenID) {
+                        hitStop = true
+                        break
+                    }
+                    if tokensToEmit.count >= maxEmittable {
+                        break
+                    }
+                }
+            }
+            let nextGeneratedCount = generatedTokenIDs.count + tokensToEmit.count
+            let nextRemaining = maxNewTokens - nextGeneratedCount
+            let nextStagedTokenID: Int?
+            let nextStagedIsStop: Bool
+            if !hitStop && nextRemaining > 0 && !stopTokenSet.isEmpty {
+                let candidate = Int(stagedFirstNext.item(Int.self))
+                nextStagedTokenID = candidate
+                nextStagedIsStop = stopTokenSet.contains(candidate)
+            } else {
+                nextStagedTokenID = nil
+                nextStagedIsStop = false
+            }
+
             // ── Prefetch next draft (overlaps with rollback on GPU) ──
-            let nextRemaining = maxNewTokens - generatedTokenIDs.count - commitCount
             let nextBlockLen = max(1, min(effectiveBlockTokens, nextRemaining))
-            if nextBlockLen > 1 && generatedTokenIDs.count + commitCount < maxNewTokens {
+            if !hitStop && !nextStagedIsStop && nextBlockLen > 1 && nextRemaining > 0 {
                 prefetchedDraft = draftBackend.draftGreedy(
                     targetModel: targetModel,
                     draftModel: draftModel,
@@ -661,18 +702,14 @@ public enum DFlashRuntime {
             }
             replayNsTotal += replayNs
             cyclesCompleted += 1
-            acceptedFromDraft += acceptanceLen
+            let emittedAcceptedDrafts = wasFirstTokenYielded
+                ? tokensToEmit.count
+                : max(0, tokensToEmit.count - 1)
+            acceptedFromDraft += emittedAcceptedDrafts
 
             // ── Emit tokens ───────────────────────────────────
-            let committedIDs = committedSegment.asArray(Int.self)
-            for tokenID in committedIDs {
-                guard generatedTokenIDs.count < maxNewTokens else { break }
-
-                if firstTokenYielded {
-                    firstTokenYielded = false
-                    continue
-                }
-
+            firstTokenYielded = false
+            for tokenID in tokensToEmit {
                 generatedTokenIDs.append(tokenID)
 
                 let acceptanceRatio = generatedTokenIDs.count > 0
@@ -686,9 +723,21 @@ public enum DFlashRuntime {
                 ))
             }
 
-            // Check for stop tokens (O(1) via Set)
-            let hit = committedIDs.contains { stopTokenSet.contains($0) }
-            if hit { break }
+            if hitStop { break }
+
+            if nextStagedIsStop, let stopID = nextStagedTokenID {
+                generatedTokenIDs.append(stopID)
+                let acceptanceRatio = generatedTokenIDs.count > 0
+                    ? Double(acceptedFromDraft) / Double(generatedTokenIDs.count)
+                    : 0.0
+                yield(.token(
+                    tokenID: stopID,
+                    generatedTokens: generatedTokenIDs.count,
+                    acceptanceRatio: acceptanceRatio,
+                    cyclesCompleted: cyclesCompleted
+                ))
+                break
+            }
 
             stagedFirst = stagedFirstNext
         }

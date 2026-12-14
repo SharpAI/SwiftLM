@@ -190,6 +190,11 @@ public final class InferenceEngine: ObservableObject {
         self.state = .ready(modelId: modelId)
     }
 
+    /// Test hook: overrides the observed thermal level without mutating process state.
+    func setThermalLevelForTesting(_ level: ThermalLevel) {
+        self.thermalLevel = level
+    }
+
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
@@ -312,11 +317,12 @@ public final class InferenceEngine: ObservableObject {
     /// only active expert weights are resident in RAM during inference.
     public func load(modelId: String) async {
         guard state != .ready(modelId: modelId) else { return }
-        activeGeneration.cancelAndInvalidate()
+        if case .generating = state, currentModelId == modelId, container != nil { return }
         guard !thermalLevel.isThrottled else {
             state = .error("Device is too hot. Let it cool before loading a model.")
             return
         }
+        activeGeneration.cancelAndInvalidate()
         corruptedModelId = nil
 
         // A path the user pointed the app at directly (e.g. via "Add Local
@@ -338,7 +344,7 @@ public final class InferenceEngine: ObservableObject {
         // would fall through to verifyModelIntegrity/downloadThenLoad below and
         // try to download the raw filesystem path as if it were a repo id.
         if modelId.hasPrefix("/") {
-            releaseLoadedModelResources()
+            dropLoadedModel()
             state = .error(
                 "Can't find \"\(URL(filePath: modelId).lastPathComponent)\" — the folder may have "
                     + "moved or its drive isn't connected."
@@ -394,7 +400,7 @@ public final class InferenceEngine: ObservableObject {
     ///   downloaded, resolved through the existing `ModelStorage` id-based
     ///   helpers, which still work for that case unchanged.
     private func loadVerifiedModel(modelId: String, localDirectory: URL? = nil) async {
-        releaseLoadedModelResources()
+        dropLoadedModel()
         setLoadingState(progress: 0.05, stage: "Preparing model configuration")
         currentModelId = modelId
         let explicitLocalDirectory = localDirectory
@@ -571,13 +577,19 @@ public final class InferenceEngine: ObservableObject {
         state = .idle
     }
 
-    private func releaseLoadedModelResources() {
+    /// Cancels active generation and releases the currently loaded model without
+    /// changing MLX's Metal buffer cache limit.
+    private func dropLoadedModel() {
         activeGeneration.cancelAndInvalidate()
         container = nil
         currentModelId = nil
         maxContextWindow = 0
         activeContextTokens = 0
         ExpertStreamingConfig.shared.deactivate()
+    }
+
+    private func releaseLoadedModelResources() {
+        dropLoadedModel()
         MLX.Memory.cacheLimit = 0
     }
 

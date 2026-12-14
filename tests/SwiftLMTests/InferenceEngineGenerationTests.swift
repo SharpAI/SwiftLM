@@ -734,7 +734,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
         _ = await consumer.value
 
         let countAfterLoad = model.forwardCount
-        try? await Task.sleep(for: .milliseconds(80))
+        try? await Task.sleep(nanoseconds: 80_000_000)
 
         XCTAssertLessThan(
             model.forwardCount, 30,
@@ -771,11 +771,123 @@ final class InferenceEngineGenerationTests: XCTestCase {
         await consumer2.value
 
         let countAfterMissingLoad = model2.forwardCount
-        try? await Task.sleep(for: .milliseconds(80))
+        try? await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertLessThan(model2.forwardCount, 30, "load() on missing local path must cancel active generation")
         XCTAssertLessThanOrEqual(model2.forwardCount - countAfterMissingLoad, 2)
         guard case .error = engine2.state else {
             return XCTFail("expected missing-path load() to preserve .error state, got \(engine2.state)")
         }
+    }
+
+    @MainActor
+    func testLoadVerifiedModelPreservesMetalCacheLimit() async throws {
+        let previousLimit = MLX.Memory.cacheLimit
+        let customLimit = 64 * 1024 * 1024
+        MLX.Memory.cacheLimit = customLimit
+        defer { MLX.Memory.cacheLimit = previousLimit }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftlm-cache-limit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try "{}".write(to: tempDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+        let model = MockLanguageModel(vocabSize: 16, mode: .sequence([1], repeatLast: true))
+        let engine = makeEngine(model: model, table: [1: "x"])
+
+        await engine.load(modelId: tempDir.path)
+        XCTAssertEqual(
+            MLX.Memory.cacheLimit, customLimit,
+            "loadVerifiedModel must not zero MLX.Memory.cacheLimit"
+        )
+
+        let missingPath = "/private/tmp/swiftlm-missing-cache-\(UUID().uuidString)/model"
+        await engine.load(modelId: missingPath)
+        XCTAssertEqual(
+            MLX.Memory.cacheLimit, customLimit,
+            "missing local path load() must not zero MLX.Memory.cacheLimit"
+        )
+    }
+
+    @MainActor
+    func testLoadRefusedBySeriousThermalStateDoesNotCancelActiveGeneration() async {
+        let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .sequence([1], repeatLast: true),
+            stepDelaySeconds: 0.005
+        )
+        let engine = makeEngine(model: model, table: [1: "x"])
+
+        let consumer = Task { @MainActor in
+            var output = ""
+            for await tok in engine.generate(
+                messages: [.user("keep going")],
+                config: GenerationConfig(maxTokens: 12, temperature: 0.0)
+            ) {
+                output += tok.text
+            }
+            return output
+        }
+
+        for _ in 0 ..< 100 where model.forwardCount == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine.state, .generating)
+
+        engine.setThermalLevelForTesting(.serious)
+        await engine.load(modelId: "/private/tmp/swiftlm-other-\(UUID().uuidString)")
+
+        guard case .error(let msg) = engine.state else {
+            return XCTFail("expected .error when load() is refused at .serious, got \(engine.state)")
+        }
+        XCTAssertTrue(msg.contains("too hot"), "unexpected error message: \(msg)")
+
+        let output = await consumer.value
+        XCTAssertEqual(
+            output, String(repeating: "x", count: 12),
+            "refused thermal load() must not cancel or truncate the running generation"
+        )
+        guard case .error = engine.state else {
+            return XCTFail("finishing generation must not overwrite thermal refusal .error, got \(engine.state)")
+        }
+        XCTAssertEqual(engine.loadedModelId, "mock/model", "old model must stay resident after refused load()")
+    }
+
+    @MainActor
+    func testLoadOfAlreadyLoadedModelWhileGeneratingIsNoOp() async {
+        let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .sequence([1], repeatLast: true),
+            stepDelaySeconds: 0.005
+        )
+        let engine = makeEngine(model: model, table: [1: "x"])
+
+        let consumer = Task { @MainActor in
+            var output = ""
+            for await tok in engine.generate(
+                messages: [.user("same model")],
+                config: GenerationConfig(maxTokens: 12, temperature: 0.0)
+            ) {
+                output += tok.text
+            }
+            return output
+        }
+
+        for _ in 0 ..< 100 where model.forwardCount == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine.state, .generating)
+
+        // Selecting the already-loaded model mid-generation must be a no-op.
+        await engine.load(modelId: "mock/model")
+        XCTAssertEqual(engine.state, .generating)
+
+        let output = await consumer.value
+        XCTAssertEqual(
+            output, String(repeating: "x", count: 12),
+            "load() of the already-loaded model during generation must not truncate the reply"
+        )
+        XCTAssertEqual(engine.state, .ready(modelId: "mock/model"))
+        XCTAssertEqual(engine.loadedModelId, "mock/model")
     }
 }

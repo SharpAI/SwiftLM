@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 @testable import DFlash
+import MLXLLM
 import MLXLMCommon
 @testable import SwiftLM
 
@@ -232,6 +233,37 @@ final class DFlashStreamBridgeTests: XCTestCase {
         XCTAssertFalse(content.contains("<tool_call>"), "the tool call was handed over as text: \(content)")
         XCTAssertEqual(content, "Checking.")
         XCTAssertEqual(info?.stopReason, .stop)
+    }
+
+    /// Chunked prefill progress from DFlash must reach `activePrefillProgressHook` so
+    /// `X-SwiftLM-Prefill-Progress: true` heartbeats advance `n_past` instead of staying at 0.
+    func testBridgeForwardsPrefillProgressEvents() async throws {
+        let previousHook = activePrefillProgressHook
+        defer { activePrefillProgressHook = previousHook }
+
+        let lock = NSLock()
+        var recorded: [(Int, Int)] = []
+        activePrefillProgressHook = { processed, total in
+            lock.withLock { recorded.append((processed, total)) }
+        }
+
+        let (events, continuation) = AsyncStream<DFlashEvent>.makeStream()
+        continuation.yield(.prefillProgress(tokensProcessed: 2048, tokensTotal: 5000))
+        continuation.yield(.prefillProgress(tokensProcessed: 5000, tokensTotal: 5000))
+        continuation.yield(.prefill(promptTokenCount: 5000, prefillUs: 100_000))
+        continuation.yield(.token(tokenID: 1, generatedTokens: 1, acceptanceRatio: 0, cyclesCompleted: 0))
+        continuation.yield(.summary(DFlashSummary(
+            elapsedUs: 200_000, promptTokenCount: 5000, generatedTokenIDs: [1],
+            acceptedFromDraft: 0, acceptanceRatio: 0, blockTokens: 16, cyclesCompleted: 0,
+            phaseTimingsUs: .init(prefill: 100_000, draft: 0, verify: 0, replay: 0))))
+        continuation.finish()
+
+        for await _ in dflashGenerationStream(
+            events, tokenLimit: 10, stopTokenIDs: [], handler: SpellingHandler()) {}
+
+        let updates = lock.withLock { recorded }
+        XCTAssertEqual(updates.map(\.0), [2048, 5000])
+        XCTAssertEqual(updates.map(\.1), [5000, 5000])
     }
 }
 

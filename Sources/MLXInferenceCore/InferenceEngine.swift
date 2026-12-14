@@ -312,6 +312,7 @@ public final class InferenceEngine: ObservableObject {
     /// only active expert weights are resident in RAM during inference.
     public func load(modelId: String) async {
         guard state != .ready(modelId: modelId) else { return }
+        activeGeneration.cancelAndInvalidate()
         guard !thermalLevel.isThrottled else {
             state = .error("Device is too hot. Let it cool before loading a model.")
             return
@@ -337,6 +338,7 @@ public final class InferenceEngine: ObservableObject {
         // would fall through to verifyModelIntegrity/downloadThenLoad below and
         // try to download the raw filesystem path as if it were a repo id.
         if modelId.hasPrefix("/") {
+            releaseLoadedModelResources()
             state = .error(
                 "Can't find \"\(URL(filePath: modelId).lastPathComponent)\" — the folder may have "
                     + "moved or its drive isn't connected."
@@ -392,6 +394,7 @@ public final class InferenceEngine: ObservableObject {
     ///   downloaded, resolved through the existing `ModelStorage` id-based
     ///   helpers, which still work for that case unchanged.
     private func loadVerifiedModel(modelId: String, localDirectory: URL? = nil) async {
+        releaseLoadedModelResources()
         setLoadingState(progress: 0.05, stage: "Preparing model configuration")
         currentModelId = modelId
         let explicitLocalDirectory = localDirectory
@@ -662,24 +665,33 @@ func stripThinkingTags(from text: String) -> String {
 private final class ActiveGenerationSlot: @unchecked Sendable {
     private let lock = NSLock()
     private var sequence: UInt64 = 0
+    private var finishedSequence: UInt64 = 0
     private var task: Task<Void, Never>?
 
-    func nextSequence() -> UInt64 {
-        lock.withLock {
+    /// Reserves the next run sequence and immediately cancels any previously active task.
+    func beginRun() -> UInt64 {
+        let (seq, displaced): (UInt64, Task<Void, Never>?) = lock.withLock {
             sequence &+= 1
-            return sequence
-        }
-    }
-
-    /// Installs `newTask` if `seq` is still current, cancelling any displaced task.
-    func install(_ newTask: Task<Void, Never>, for seq: UInt64) {
-        let displaced: Task<Void, Never>? = lock.withLock {
-            guard sequence == seq else { return newTask }
             let previous = task
-            task = newTask
-            return previous
+            task = nil
+            return (sequence, previous)
         }
         displaced?.cancel()
+        return seq
+    }
+
+    /// Installs `newTask` if `seq` is still current and has not already finished;
+    /// cancels `newTask` immediately if a newer run or invalidation displaced it.
+    func install(_ newTask: Task<Void, Never>, for seq: UInt64) {
+        let shouldCancelNew: Bool = lock.withLock {
+            guard sequence == seq else { return true }
+            guard finishedSequence != seq else { return false }
+            task = newTask
+            return false
+        }
+        if shouldCancelNew {
+            newTask.cancel()
+        }
     }
 
     /// Cancels the active generation (if any) and invalidates its sequence number so its
@@ -701,6 +713,7 @@ private final class ActiveGenerationSlot: @unchecked Sendable {
     func clearIfCurrent(_ seq: UInt64) {
         lock.withLock {
             if sequence == seq {
+                finishedSequence = seq
                 task = nil
             }
         }
@@ -745,11 +758,17 @@ extension InferenceEngine {
         messages: [ChatMessage],
         config: GenerationConfig = .default
     ) -> AsyncStream<GenerationToken> {
-        let runID = activeGeneration.nextSequence()
+        let runID = activeGeneration.beginRun()
         return AsyncStream { continuation in
             let task = Task { @MainActor in
                 defer {
-                    self.activeGeneration.clearIfCurrent(runID)
+                    if self.activeGeneration.isCurrent(runID) {
+                        if case .generating = self.state {
+                            self.state = (self.container != nil ? self.currentModelId : nil)
+                                .map { .ready(modelId: $0) } ?? .idle
+                        }
+                        self.activeGeneration.clearIfCurrent(runID)
+                    }
                     continuation.finish()
                 }
                 guard !Task.isCancelled, self.activeGeneration.isCurrent(runID),
@@ -1005,11 +1024,11 @@ extension InferenceEngine {
                     let msg = "Model weights are corrupted or incomplete. Please re-download the model."
                     print("[InferenceEngine] Latched SSD error after generation: \(latchedError.localizedDescription)")
                     self.markModelCorrupted(modelId: self.currentModelId, message: msg)
-                } else if case .error = self.state {
-                    // Already in error state from catch block above
-                } else {
-                    self.state = self.currentModelId.map { .ready(modelId: $0) } ?? .idle
                 }
+                // State restoration from `.generating` back to `.ready`/`.idle` happens
+                // uniformly in `defer` above so early returns (prepare-phase cancellation,
+                // maxTokens <= 0, thermal pause, or pre-start cancellation) never leave
+                // the engine stuck in `.generating`.
             }
             activeGeneration.install(task, for: runID)
             continuation.onTermination = { _ in task.cancel() }

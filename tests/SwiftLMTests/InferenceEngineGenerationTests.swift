@@ -65,6 +65,70 @@ final class InferenceEngineGenerationTests: XCTestCase {
         }
     }
 
+    /// Cooperative async gate for deterministic cancellation timing without blocking the pool.
+    private final class AsyncGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+        private var enterWaiter: CheckedContinuation<Void, Never>?
+        private var released = false
+        private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+        func waitUntilEntered() async {
+            await withCheckedContinuation { cont in
+                let alreadyEntered: Bool = lock.withLock {
+                    if entered { return true }
+                    enterWaiter = cont
+                    return false
+                }
+                if alreadyEntered {
+                    cont.resume()
+                }
+            }
+        }
+
+        func signalEnteredAndWaitForRelease() async {
+            let waiterToResume: CheckedContinuation<Void, Never>? = lock.withLock {
+                entered = true
+                let w = enterWaiter
+                enterWaiter = nil
+                return w
+            }
+            waiterToResume?.resume()
+
+            await withCheckedContinuation { cont in
+                let alreadyReleased: Bool = lock.withLock {
+                    if released { return true }
+                    releaseWaiter = cont
+                    return false
+                }
+                if alreadyReleased {
+                    cont.resume()
+                }
+            }
+        }
+
+        func release() {
+            let waiterToResume: CheckedContinuation<Void, Never>? = lock.withLock {
+                released = true
+                let w = releaseWaiter
+                releaseWaiter = nil
+                return w
+            }
+            waiterToResume?.resume()
+        }
+    }
+
+    /// Processor that pauses in `prepare(input:)` until released so tests can cancel the
+    /// consumer during prompt preparation and verify `InferenceEngine.state` recovers to `.ready`.
+    private struct GatedProcessor: UserInputProcessor {
+        let gate: AsyncGate
+
+        func prepare(input: UserInput) async throws -> LMInput {
+            await gate.signalEnteredAndWaitForRelease()
+            return LMInput(tokens: MLXArray([Int32(1), Int32(2)]))
+        }
+    }
+
     /// Tiny in-memory LanguageModel with configurable logit mode:
     /// - `.uniform`: flat zero logits over `vocabSize` (pure RNG draw, exercises `params.seed`)
     /// - `.sequence([Int])`: deterministic one-hot logits emitting each token ID in order
@@ -77,6 +141,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
         let vocabSize: Int
         let mode: Mode
         let stepDelaySeconds: TimeInterval
+        let onNewCache: (@Sendable () -> Void)?
         private let lock = NSLock()
         private var _forwardCount = 0
 
@@ -84,10 +149,16 @@ final class InferenceEngineGenerationTests: XCTestCase {
             lock.withLock { _forwardCount }
         }
 
-        init(vocabSize: Int = 64, mode: Mode, stepDelaySeconds: TimeInterval = 0) {
+        init(
+            vocabSize: Int = 64,
+            mode: Mode,
+            stepDelaySeconds: TimeInterval = 0,
+            onNewCache: (@Sendable () -> Void)? = nil
+        ) {
             self.vocabSize = vocabSize
             self.mode = mode
             self.stepDelaySeconds = stepDelaySeconds
+            self.onNewCache = onNewCache
             super.init()
         }
 
@@ -98,7 +169,8 @@ final class InferenceEngineGenerationTests: XCTestCase {
         }
 
         func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-            [KVCacheSimple()]
+            onNewCache?()
+            return [KVCacheSimple()]
         }
 
         func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
@@ -142,7 +214,8 @@ final class InferenceEngineGenerationTests: XCTestCase {
         model: MockLanguageModel,
         table: [Int: String],
         eosTokenID: Int? = nil,
-        modelId: String = "mock/model"
+        modelId: String = "mock/model",
+        processor: any UserInputProcessor = FixedProcessor()
     ) -> InferenceEngine {
         var config = ModelConfiguration(id: modelId)
         if let eosTokenID {
@@ -151,7 +224,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
         let context = ModelContext(
             configuration: config,
             model: model,
-            processor: FixedProcessor(),
+            processor: processor,
             tokenizer: TableTokenizer(table: table, eosTokenID: eosTokenID)
         )
         let engine = InferenceEngine()
@@ -456,5 +529,253 @@ final class InferenceEngineGenerationTests: XCTestCase {
         XCTAssertLessThan(firstCount, 20, "starting a second generate() must cancel the first")
         XCTAssertEqual(secondOutput, "xxx")
         XCTAssertEqual(engine.state, .ready(modelId: "mock/model"))
+    }
+
+    // MARK: - 7. Prepare-phase cancellation, early-exiting superseding runs, and load() cancellation
+
+    @MainActor
+    func testCancelDuringPromptPreparationRestoresReadyState() async {
+        let gate = AsyncGate()
+        let model = MockLanguageModel(vocabSize: 16, mode: .sequence([1], repeatLast: true))
+        let engine = makeEngine(model: model, table: [1: "x"], processor: GatedProcessor(gate: gate))
+
+        // Mirror ChatViewModel.stopGeneration(), which cancels only the consumer task.
+        let consumer = Task { @MainActor in
+            for await _ in engine.generate(
+                messages: [.user("hello")],
+                config: GenerationConfig(maxTokens: 16, temperature: 0.0)
+            ) {}
+        }
+
+        await gate.waitUntilEntered()
+        XCTAssertEqual(engine.state, .generating)
+
+        consumer.cancel()
+        gate.release()
+        await consumer.value
+
+        // Allow the engine's MainActor task to run its cleanup path.
+        for _ in 0 ..< 20 where engine.state == .generating {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(
+            engine.state, .ready(modelId: "mock/model"),
+            "cancelling during container.prepare() must restore .ready rather than leaving .generating"
+        )
+        XCTAssertEqual(model.forwardCount, 0, "cancelled prepare must not start decode")
+    }
+
+    @MainActor
+    func testCancelDuringCacheCreationRestoresReadyState() async {
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .sequence([1], repeatLast: true),
+            onNewCache: {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 2.0)
+            }
+        )
+        let engine = makeEngine(model: model, table: [1: "x"])
+
+        let consumer = Task { @MainActor in
+            for await _ in engine.generate(
+                messages: [.user("hello")],
+                config: GenerationConfig(maxTokens: 16, temperature: 0.0)
+            ) {}
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                _ = entered.wait(timeout: .now() + 2.0)
+                cont.resume()
+            }
+        }
+        XCTAssertEqual(engine.state, .generating)
+
+        consumer.cancel()
+        await consumer.value
+        release.signal()
+
+        for _ in 0 ..< 20 where engine.state == .generating {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(
+            engine.state, .ready(modelId: "mock/model"),
+            "cancelling during newCache() must restore .ready rather than leaving .generating"
+        )
+        XCTAssertEqual(model.forwardCount, 0, "cancelled cache creation must not start decode")
+    }
+
+    @MainActor
+    func testSupersedingGenerateWithZeroMaxTokensRestoresReadyState() async {
+        let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .sequence([1], repeatLast: true),
+            stepDelaySeconds: 0.005
+        )
+        let engine = makeEngine(model: model, table: [1: "x"])
+
+        let firstStream = engine.generate(
+            messages: [.user("first")],
+            config: GenerationConfig(maxTokens: 200, temperature: 0.0)
+        )
+        var firstCount = 0
+        var secondCount = 0
+
+        for await _ in firstStream {
+            firstCount += 1
+            if firstCount == 2 {
+                XCTAssertEqual(engine.state, .generating)
+                // Run B supersedes Run A and exits early via `maxTokens <= 0` (e.g. ServerManager max_tokens=0).
+                let secondStream = engine.generate(
+                    messages: [.user("zero")],
+                    config: GenerationConfig(maxTokens: 0, temperature: 0.0)
+                )
+                for await _ in secondStream {
+                    secondCount += 1
+                }
+            }
+        }
+
+        for _ in 0 ..< 20 where engine.state == .generating {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(secondCount, 0)
+        XCTAssertLessThan(firstCount, 20, "superseding run must cancel Run A")
+        XCTAssertEqual(
+            engine.state, .ready(modelId: "mock/model"),
+            "an early-exiting superseding run (maxTokens <= 0) must restore .ready"
+        )
+    }
+
+    @MainActor
+    func testSupersedingGenerateCancelledBeforeStartRestoresReadyState() async {
+        let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .sequence([1], repeatLast: true),
+            stepDelaySeconds: 0.005
+        )
+        let engine = makeEngine(model: model, table: [1: "x"])
+
+        let firstStream = engine.generate(
+            messages: [.user("first")],
+            config: GenerationConfig(maxTokens: 200, temperature: 0.0)
+        )
+        var firstCount = 0
+
+        for await _ in firstStream {
+            firstCount += 1
+            if firstCount == 2 {
+                XCTAssertEqual(engine.state, .generating)
+                // Start Run B while MainActor is currently executing this frame, and cancel its
+                // stream from an already-cancelled detached consumer before Run B's MainActor task starts.
+                let secondStream = engine.generate(
+                    messages: [.user("cancelled-before-start")],
+                    config: GenerationConfig(maxTokens: 16, temperature: 0.0)
+                )
+                let cancelledConsumer = Task.detached {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    for await _ in secondStream {}
+                }
+                await cancelledConsumer.value
+            }
+        }
+
+        for _ in 0 ..< 20 where engine.state == .generating {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertLessThan(firstCount, 20, "superseding run must cancel Run A")
+        XCTAssertEqual(
+            engine.state, .ready(modelId: "mock/model"),
+            "a superseding run cancelled before starting must restore .ready"
+        )
+    }
+
+    @MainActor
+    func testLoadCancelsActiveGenerationWithoutOverwritingLoadState() async throws {
+        let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .sequence([1], repeatLast: true),
+            stepDelaySeconds: 0.005
+        )
+        let engine = makeEngine(model: model, table: [1: "x"])
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftlm-load-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try "{}".write(to: tempDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+        let consumer = Task { @MainActor in
+            var count = 0
+            for await _ in engine.generate(
+                messages: [.user("long")],
+                config: GenerationConfig(maxTokens: 200, temperature: 0.0)
+            ) {
+                count += 1
+            }
+            return count
+        }
+
+        // Wait until generation is actively producing tokens.
+        for _ in 0 ..< 100 where model.forwardCount == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine.state, .generating)
+
+        // Load a local directory (takes the already-downloaded / loadVerifiedModel path).
+        await engine.load(modelId: tempDir.path)
+        _ = await consumer.value
+
+        let countAfterLoad = model.forwardCount
+        try? await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertLessThan(
+            model.forwardCount, 30,
+            "load() on a local/already-downloaded model must cancel active generation instead of running all 200 steps"
+        )
+        XCTAssertLessThanOrEqual(
+            model.forwardCount - countAfterLoad, 2,
+            "cancelled generation must not keep executing forward passes after load()"
+        )
+        guard case .error = engine.state else {
+            return XCTFail("expected failed load() to preserve .error state, got \(engine.state)")
+        }
+
+        // Also verify load() with a missing absolute path cancels an active generation.
+        let model2 = MockLanguageModel(
+            vocabSize: 16,
+            mode: .sequence([1], repeatLast: true),
+            stepDelaySeconds: 0.005
+        )
+        let engine2 = makeEngine(model: model2, table: [1: "x"])
+        let consumer2 = Task { @MainActor in
+            for await _ in engine2.generate(
+                messages: [.user("long")],
+                config: GenerationConfig(maxTokens: 200, temperature: 0.0)
+            ) {}
+        }
+        for _ in 0 ..< 100 where model2.forwardCount == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine2.state, .generating)
+
+        let missingPath = "/private/tmp/swiftlm-missing-\(UUID().uuidString)/model"
+        await engine2.load(modelId: missingPath)
+        await consumer2.value
+
+        let countAfterMissingLoad = model2.forwardCount
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertLessThan(model2.forwardCount, 30, "load() on missing local path must cancel active generation")
+        XCTAssertLessThanOrEqual(model2.forwardCount - countAfterMissingLoad, 2)
+        guard case .error = engine2.state else {
+            return XCTFail("expected missing-path load() to preserve .error state, got \(engine2.state)")
+        }
     }
 }

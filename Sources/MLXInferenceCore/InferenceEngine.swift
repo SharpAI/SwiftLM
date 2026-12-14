@@ -161,7 +161,9 @@ public final class InferenceEngine: ObservableObject {
     private var currentModelId: String?
     /// The ID of the last model that was successfully loaded. Remains set during .generating.
     public var loadedModelId: String? { currentModelId }
-    private var generationTask: Task<Void, Never>?
+    /// Thread-safe slot for the active generation task so `nonisolated generate()` can
+    /// register cancellation synchronously before returning the `AsyncStream`.
+    private let activeGeneration = ActiveGenerationSlot()
 
     // All NotificationCenter observers collected for clean deregistration
     // nonisolated(unsafe): populated exclusively from MainActor init, read only in deinit
@@ -178,6 +180,14 @@ public final class InferenceEngine: ObservableObject {
 
     public init() {
         setupPressureHandlers()
+    }
+
+    /// Test hook: attaches an in-memory `ModelContainer` without disk or network I/O.
+    /// Deliberately not public — tests reach it through `@testable import MLXInferenceCore`.
+    func setLoadedContainerForTesting(_ container: ModelContainer, modelId: String) {
+        self.container = container
+        self.currentModelId = modelId
+        self.state = .ready(modelId: modelId)
     }
 
     deinit {
@@ -545,6 +555,7 @@ public final class InferenceEngine: ObservableObject {
             }
 
             container = nil
+            currentModelId = nil
             self.maxContextWindow = 0
             self.activeContextTokens = 0
         }
@@ -558,8 +569,7 @@ public final class InferenceEngine: ObservableObject {
     }
 
     private func releaseLoadedModelResources() {
-        generationTask?.cancel()
-        generationTask = nil
+        activeGeneration.cancelAndInvalidate()
         container = nil
         currentModelId = nil
         maxContextWindow = 0
@@ -646,23 +656,115 @@ func stripThinkingTags(from text: String) -> String {
     return stripped ? result.trimmingCharacters(in: .whitespacesAndNewlines) : result
 }
 
+/// Thread-safe slot tracking the single active generation task so `nonisolated generate()`
+/// can register cancellation synchronously before returning the stream, and `stopGeneration()`
+/// / `unload()` / a superseding `generate()` can cancel it without racing `@MainActor`.
+private final class ActiveGenerationSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sequence: UInt64 = 0
+    private var task: Task<Void, Never>?
+
+    func nextSequence() -> UInt64 {
+        lock.withLock {
+            sequence &+= 1
+            return sequence
+        }
+    }
+
+    /// Installs `newTask` if `seq` is still current, cancelling any displaced task.
+    func install(_ newTask: Task<Void, Never>, for seq: UInt64) {
+        let displaced: Task<Void, Never>? = lock.withLock {
+            guard sequence == seq else { return newTask }
+            let previous = task
+            task = newTask
+            return previous
+        }
+        displaced?.cancel()
+    }
+
+    /// Cancels the active generation (if any) and invalidates its sequence number so its
+    /// cleanup path cannot clobber subsequent engine state.
+    func cancelAndInvalidate() {
+        let active: Task<Void, Never>? = lock.withLock {
+            sequence &+= 1
+            let current = task
+            task = nil
+            return current
+        }
+        active?.cancel()
+    }
+
+    func isCurrent(_ seq: UInt64) -> Bool {
+        lock.withLock { sequence == seq }
+    }
+
+    func clearIfCurrent(_ seq: UInt64) {
+        lock.withLock {
+            if sequence == seq {
+                task = nil
+            }
+        }
+    }
+}
+
 extension InferenceEngine {
     // MARK: — Generation (continued)
+
+    private static let stopMarkers = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>"]
+
+    /// Earliest occurrence of any hard-stop marker in `text`.
+    private static func earliestStopMarkerRange(in text: String) -> Range<String.Index>? {
+        var earliest: Range<String.Index>?
+        for marker in stopMarkers {
+            guard let range = text.range(of: marker) else { continue }
+            if earliest == nil || range.lowerBound < earliest!.lowerBound {
+                earliest = range
+            }
+        }
+        return earliest
+    }
+
+    /// Longest proper prefix of any stop marker that matches the suffix of `text`,
+    /// held back until the next chunk resolves whether a split stop marker is forming.
+    private static func pendingStopMarkerPrefixLength(_ text: String) -> Int {
+        var longest = 0
+        for marker in stopMarkers {
+            let maxLen = min(text.count, marker.count - 1)
+            guard maxLen > 0 else { continue }
+            for len in stride(from: maxLen, through: 1, by: -1) where len > longest {
+                if text.hasSuffix(marker.prefix(len)) {
+                    longest = len
+                    break
+                }
+            }
+        }
+        return longest
+    }
 
     public nonisolated func generate(
         messages: [ChatMessage],
         config: GenerationConfig = .default
     ) -> AsyncStream<GenerationToken> {
-        AsyncStream { continuation in
-            Task { @MainActor in
-                guard let container = self.container else {
-                    continuation.finish(); return
+        let runID = activeGeneration.nextSequence()
+        return AsyncStream { continuation in
+            let task = Task { @MainActor in
+                defer {
+                    self.activeGeneration.clearIfCurrent(runID)
+                    continuation.finish()
+                }
+                guard !Task.isCancelled, self.activeGeneration.isCurrent(runID),
+                      let container = self.container else {
+                    return
                 }
 
                 // Don't generate when throttled
                 if self.thermalLevel == .critical {
                     continuation.yield(GenerationToken(text: "\n\n[Generation paused: device temperature critical]"))
-                    continuation.finish(); return
+                    return
+                }
+
+                guard config.maxTokens > 0 else {
+                    return
                 }
 
                 self.state = .generating
@@ -711,19 +813,36 @@ extension InferenceEngine {
                         prefillStepSize: config.prefillSize
                     )
                     params.repetitionContextSize = 20
+                    // MLXLMCommon samplers draw from their own RandomState seeded via
+                    // GenerateParameters.seed (#219); also seed global MLXRandom for paths
+                    // that sample from it directly.
+                    params.seed = config.seed
+                    if let seed = config.seed {
+                        MLX.seed(seed)
+                    }
 
                     var thinkingActive = false
-                    var outputText = ""
+                    var emittedOutput = ""
+                    var heldStopTail = ""
+                    var stoppedByMarker = false
                     var tokenCount = 0
+
+                    func emitText(_ fragment: String) {
+                        guard !fragment.isEmpty else { return }
+                        emittedOutput += fragment
+                        if config.enableThinking {
+                            if emittedOutput.contains("<think>") && !emittedOutput.contains("</think>") {
+                                thinkingActive = true
+                            } else if emittedOutput.contains("</think>") {
+                                thinkingActive = false
+                            }
+                        }
+                        continuation.yield(GenerationToken(text: fragment, isThinking: thinkingActive))
+                    }
 
                     // ── Metrics timing ──────────────────────────────────────
                     let generationStart = Date()
                     var firstTokenDate: Date? = nil
-
-                    // Set RNG seed for reproducible output when requested.
-                    if let seed = config.seed {
-                        MLX.seed(seed)
-                    }
 
                     // Pass enable_thinking to the Jinja chat template so the model
                     // actually generates <think> blocks when thinking mode is ON.
@@ -737,6 +856,7 @@ extension InferenceEngine {
                         additionalContext: additionalContext
                     )
                     let lmInput = try await container.prepare(input: userInput)
+                    guard !Task.isCancelled, self.activeGeneration.isCurrent(runID) else { return }
                     
                     // Use the real token count from the prepared LMInput rather than
                     // a character-length heuristic (which was consistently off by 2–3×
@@ -750,6 +870,7 @@ extension InferenceEngine {
                     // KVCacheSimple is a cache object (not a neural-network Module), so we
                     // iterate the cache array — mirroring the pattern in Server.swift.
                     let cache = try await container.perform { ctx in try ctx.model.newCache(parameters: params) }
+                    guard !Task.isCancelled, self.activeGeneration.isCurrent(runID) else { return }
                     if config.turboKV {
                         for layer in cache {
                             if let simple = layer as? KVCacheSimple {
@@ -784,7 +905,7 @@ extension InferenceEngine {
                     var mtpAcceptanceRate: Double? = nil
 
                     for await generation in stream {
-                        guard !Task.isCancelled else { break }
+                        guard !Task.isCancelled, self.activeGeneration.isCurrent(runID) else { break }
 
                         if case .chunk(let text, tokenId: _) = generation {
                             // Record time-to-first-token on the very first chunk
@@ -792,7 +913,6 @@ extension InferenceEngine {
                                 firstTokenDate = Date()
                             }
 
-                            outputText += text
                             tokenCount += 1
 
                             // Update the UI token counter periodically to save CPU
@@ -800,26 +920,30 @@ extension InferenceEngine {
                                 self.activeContextTokens = baseTokens + tokenCount
                             }
 
-                            if tokenCount >= config.maxTokens { break }
-                            
                             // Hard-stop constraint for Gemma 2/3 and DeepSeek MoE bounds since MLX fails to parse multi-array JSON eos_token_id manifests.
-                            if outputText.contains("<end_of_turn>") || outputText.contains("<|im_end|>") || outputText.contains("<|eot_id|>") {
-                                let clamped = text.replacingOccurrences(of: "<end_of_turn>", with: "")
-                                                  .replacingOccurrences(of: "<|im_end|>", with: "")
-                                                  .replacingOccurrences(of: "<|eot_id|>", with: "")
-                                continuation.yield(GenerationToken(text: clamped, isThinking: thinkingActive))
+                            // Hold any ambiguous stop-marker prefix across chunks so split markers never leak,
+                            // trim at the earliest marker (dropping trailing text), and never yield empty chunks.
+                            let candidate = heldStopTail + text
+                            if let stopRange = Self.earliestStopMarkerRange(in: candidate) {
+                                let beforeStop = String(candidate[..<stopRange.lowerBound])
+                                heldStopTail = ""
+                                stoppedByMarker = true
+                                emitText(beforeStop)
                                 break
                             }
 
-                            if config.enableThinking {
-                                if outputText.contains("<think>") && !outputText.contains("</think>") {
-                                    thinkingActive = true
-                                } else if outputText.contains("</think>") {
-                                    thinkingActive = false
-                                }
-                            }
+                            let holdLen = Self.pendingStopMarkerPrefixLength(candidate)
+                            let releasable = String(candidate.dropLast(holdLen))
+                            heldStopTail = String(candidate.suffix(holdLen))
+                            emitText(releasable)
 
-                            continuation.yield(GenerationToken(text: text, isThinking: thinkingActive))
+                            if tokenCount >= config.maxTokens {
+                                if !heldStopTail.isEmpty {
+                                    emitText(heldStopTail)
+                                    heldStopTail = ""
+                                }
+                                break
+                            }
                         } else if case .info(let info) = generation {
                             // `proposedDraftTokens`/`acceptedDraftTokens` are `Int?` as of
                             // mlx-swift-lm 348ff97 (nil for non-MTP iterators, renamed from
@@ -832,31 +956,42 @@ extension InferenceEngine {
                         }
                     }
 
+                    if !Task.isCancelled, self.activeGeneration.isCurrent(runID), !stoppedByMarker, !heldStopTail.isEmpty {
+                        emitText(heldStopTail)
+                        heldStopTail = ""
+                    }
+
                     // ── Publish metrics for the completed turn ───────────────
-                    let totalElapsed = Date().timeIntervalSince(generationStart)
-                    let ttft = firstTokenDate.map { $0.timeIntervalSince(generationStart) } ?? 0
-                    // Prefill throughput: prompt tokens / time-to-first-token
-                    let prefillTps = (ttft > 0 && baseTokens > 0)
-                        ? Double(baseTokens) / ttft
-                        : 0
-                    // Decode throughput: generated tokens / time spent decoding
-                    let decodeElapsed = totalElapsed - ttft
-                    let decodeTps = (decodeElapsed > 0 && tokenCount > 1)
-                        ? Double(tokenCount - 1) / decodeElapsed
-                        : 0
-                    self.lastMetrics = InferenceMetrics(
-                        ttft: ttft,
-                        prefillToksPerSec: prefillTps,
-                        decodeToksPerSec: decodeTps,
-                        draftAcceptanceRate: mtpAcceptanceRate
-                    )
+                    if !Task.isCancelled, self.activeGeneration.isCurrent(runID) {
+                        let totalElapsed = Date().timeIntervalSince(generationStart)
+                        let ttft = firstTokenDate.map { $0.timeIntervalSince(generationStart) } ?? 0
+                        // Prefill throughput: prompt tokens / time-to-first-token
+                        let prefillTps = (ttft > 0 && baseTokens > 0)
+                            ? Double(baseTokens) / ttft
+                            : 0
+                        // Decode throughput: generated tokens / time spent decoding
+                        let decodeElapsed = totalElapsed - ttft
+                        let decodeTps = (decodeElapsed > 0 && tokenCount > 1)
+                            ? Double(tokenCount - 1) / decodeElapsed
+                            : 0
+                        self.lastMetrics = InferenceMetrics(
+                            ttft: ttft,
+                            prefillToksPerSec: prefillTps,
+                            decodeToksPerSec: decodeTps,
+                            draftAcceptanceRate: mtpAcceptanceRate
+                        )
+                    }
+                } catch is CancellationError {
+                    // Cancelled by stopGeneration(), unload(), consumer break, or a newer generate().
                 } catch let ssdError as SSDStreamingError {
+                    guard self.activeGeneration.isCurrent(runID) else { return }
                     // Corrupted/truncated safetensors — surface a clear, actionable error
                     let msg = "Model weights are corrupted or incomplete. Please re-download the model."
                     print("[InferenceEngine] SSD Streaming Error: \(ssdError.localizedDescription)")
                     continuation.yield(GenerationToken(text: "\n\n[Error: \(msg)]"))
                     self.markModelCorrupted(modelId: self.currentModelId, message: msg)
                 } catch {
+                    guard self.activeGeneration.isCurrent(runID) else { return }
                     // Check if the generic error is also an SSD streaming issue
                     if Self.isModelCorruptionError(error) {
                         let msg = "Model weights are corrupted or incomplete. Please re-download the model."
@@ -865,6 +1000,7 @@ extension InferenceEngine {
                     continuation.yield(GenerationToken(text: "\n\n[Error: \(error.localizedDescription)]"))
                 }
 
+                guard self.activeGeneration.isCurrent(runID) else { return }
                 if let latchedError = SSDStreamingErrorLatch.shared.consume() {
                     let msg = "Model weights are corrupted or incomplete. Please re-download the model."
                     print("[InferenceEngine] Latched SSD error after generation: \(latchedError.localizedDescription)")
@@ -874,15 +1010,17 @@ extension InferenceEngine {
                 } else {
                     self.state = self.currentModelId.map { .ready(modelId: $0) } ?? .idle
                 }
-                continuation.finish()
             }
+            activeGeneration.install(task, for: runID)
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
     public func stopGeneration() {
-        generationTask?.cancel()
-        generationTask = nil
-        if let id = currentModelId { state = .ready(modelId: id) }
+        activeGeneration.cancelAndInvalidate()
+        if case .generating = state, let id = currentModelId, container != nil {
+            state = .ready(modelId: id)
+        }
     }
 
     /// Delete corrupted model files and start a fresh download.

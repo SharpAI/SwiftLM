@@ -245,7 +245,8 @@ final class InferenceEngineGenerationTests: XCTestCase {
         }
 
         // Wait briefly so any uncancelled background loop would keep advancing `forwardCount`.
-        try? await Task.sleep(for: .milliseconds(80))
+        // Use nanoseconds: Task.sleep(for:) aborts Release builds on Swift 6.2.4 (see #256).
+        try? await Task.sleep(nanoseconds: 80_000_000)
 
         XCTAssertLessThan(received.count, 20, "stopGeneration() must terminate the active stream promptly")
         XCTAssertFalse(received.joined().contains("[Error:"), "cancellation must not emit an error chunk")
@@ -272,10 +273,10 @@ final class InferenceEngineGenerationTests: XCTestCase {
         // Give the cancelled producer task time to wind down and restore `.ready`.
         for _ in 0 ..< 40 {
             if engine.state == .ready(modelId: "mock/model") { break }
-            try? await Task.sleep(for: .milliseconds(10))
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         let callsAfterStop = model.forwardCount
-        try? await Task.sleep(for: .milliseconds(60))
+        try? await Task.sleep(nanoseconds: 60_000_000)
 
         XCTAssertEqual(engine.state, .ready(modelId: "mock/model"), "early consumer termination must restore .ready")
         XCTAssertLessThan(callsAfterStop, 30, "early consumer termination must cancel generation")
@@ -299,7 +300,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
                 engine.unload()
             }
         }
-        try? await Task.sleep(for: .milliseconds(80))
+        try? await Task.sleep(nanoseconds: 80_000_000)
 
         XCTAssertEqual(engine.state, .idle, "cancelled task exiting after unload() must not overwrite .idle")
         XCTAssertNil(engine.loadedModelId)

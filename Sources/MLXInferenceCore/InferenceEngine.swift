@@ -161,9 +161,9 @@ public final class InferenceEngine: ObservableObject {
     private var currentModelId: String?
     /// The ID of the last model that was successfully loaded. Remains set during .generating.
     public var loadedModelId: String? { currentModelId }
-    /// Thread-safe slot for the active generation task so `nonisolated generate()` can
-    /// register cancellation synchronously before returning the `AsyncStream`.
-    private let activeGeneration = ActiveGenerationSlot()
+    /// Thread-safe FIFO queue serializing `nonisolated generate()` runs so concurrent
+    /// callers execute in call order without overlapping on the shared `ModelContainer`.
+    private let generationQueue = GenerationQueue()
 
     // All NotificationCenter observers collected for clean deregistration
     // nonisolated(unsafe): populated exclusively from MainActor init, read only in deinit
@@ -322,7 +322,7 @@ public final class InferenceEngine: ObservableObject {
             state = .error("Device is too hot. Let it cool before loading a model.")
             return
         }
-        activeGeneration.cancelAndInvalidate()
+        generationQueue.cancelAll()
         corruptedModelId = nil
 
         // A path the user pointed the app at directly (e.g. via "Add Local
@@ -580,7 +580,7 @@ public final class InferenceEngine: ObservableObject {
     /// Cancels active generation and releases the currently loaded model without
     /// changing MLX's Metal buffer cache limit.
     private func dropLoadedModel() {
-        activeGeneration.cancelAndInvalidate()
+        generationQueue.cancelAll()
         container = nil
         currentModelId = nil
         maxContextWindow = 0
@@ -671,64 +671,207 @@ func stripThinkingTags(from text: String) -> String {
     return stripped ? result.trimmingCharacters(in: .whitespacesAndNewlines) : result
 }
 
-/// Thread-safe slot tracking the single active generation task so `nonisolated generate()`
-/// can register cancellation synchronously before returning the stream, and `stopGeneration()`
-/// / `unload()` / a superseding `generate()` can cancel it without racing `@MainActor`.
-private final class ActiveGenerationSlot: @unchecked Sendable {
-    private let lock = NSLock()
-    private var sequence: UInt64 = 0
-    private var finishedSequence: UInt64 = 0
-    private var task: Task<Void, Never>?
+/// Sendable wrapper returning the `AsyncStream<Generation>` and underlying MLX producer
+/// `Task` from `ModelContainer.perform` so `InferenceEngine.generate(...)` can cancel and
+/// await `producerTask.value` before releasing the FIFO turn.
+private struct GenerationTaskHandle: Sendable {
+    let stream: AsyncStream<Generation>
+    let producerTask: Task<Void, Never>
+}
 
-    /// Reserves the next run sequence and immediately cancels any previously active task.
-    func beginRun() -> UInt64 {
-        let (seq, displaced): (UInt64, Task<Void, Never>?) = lock.withLock {
-            sequence &+= 1
-            let previous = task
-            task = nil
-            return (sequence, previous)
+/// Thread-safe FIFO queue serializing `InferenceEngine.generate(...)` runs so concurrent
+/// callers (e.g. `ServerManager`, background extraction, interactive chat) execute in
+/// call order without overlapping on the shared MLX `ModelContainer`.
+///
+/// Ownership invariant:
+/// - `enqueue()` assigns a ticket synchronously inside `nonisolated generate(...)`.
+///   If no run is currently active, the ticket becomes `active` immediately; otherwise
+///   it is appended to `waiters`.
+/// - Every ticket that becomes `active` (on `enqueue()` or via promotion in `finishRun`)
+///   receives `true` from `waitForTurn(_:)` and MUST invoke `finishRun(_:)` on its `defer`
+///   path — even if cancelled before or after promotion — so the queue never stalls.
+/// - `cancelTicket(_:)` cancels a single stream: waiting tickets are removed and resumed
+///   immediately with `false` without disturbing the active run; cancelling the active
+///   ticket cancels its task while leaving `active` occupied until its `defer` calls
+///   `finishRun(_:)` after the MLX producer task unwinds.
+/// - `cancelAll()` (used by `stopGeneration()`, `unload()`, `load()`, corruption recovery)
+///   cancels and invalidates the active run plus all queued waiters while keeping `active`
+///   occupied until the active run unwinds, so a new `generate()` call issued right after
+///   cancellation queues behind unwinding cleanup and never overlaps on the model.
+private final class GenerationQueue: @unchecked Sendable {
+    private final class Entry {
+        let id: UInt64
+        var task: Task<Void, Never>?
+        var continuation: CheckedContinuation<Bool, Never>?
+        var cancelled = false
+        var invalidated = false
+
+        init(id: UInt64) {
+            self.id = id
         }
-        displaced?.cancel()
-        return seq
     }
 
-    /// Installs `newTask` if `seq` is still current and has not already finished;
-    /// cancels `newTask` immediately if a newer run or invalidation displaced it.
-    func install(_ newTask: Task<Void, Never>, for seq: UInt64) {
-        let shouldCancelNew: Bool = lock.withLock {
-            guard sequence == seq else { return true }
-            guard finishedSequence != seq else { return false }
-            task = newTask
-            return false
+    private let lock = NSLock()
+    private var nextID: UInt64 = 0
+    private var active: Entry?
+    private var waiters: [Entry] = []
+    private var entries: [UInt64: Entry] = [:]
+
+    /// Synchronously reserves a FIFO ticket before `generate()` returns its `AsyncStream`.
+    func enqueue() -> UInt64 {
+        lock.withLock {
+            nextID &+= 1
+            let entry = Entry(id: nextID)
+            entries[entry.id] = entry
+            if active == nil {
+                active = entry
+            } else {
+                waiters.append(entry)
+            }
+            return entry.id
         }
-        if shouldCancelNew {
+    }
+
+    /// Attaches the driving `Task` to `id`, or cancels `newTask` immediately if the ticket
+    /// has already been cancelled or completed.
+    func install(_ newTask: Task<Void, Never>, for id: UInt64) {
+        let shouldCancel: Bool = lock.withLock {
+            guard let entry = entries[id] else { return true }
+            entry.task = newTask
+            return entry.cancelled
+        }
+        if shouldCancel {
             newTask.cancel()
         }
     }
 
-    /// Cancels the active generation (if any) and invalidates its sequence number so its
-    /// cleanup path cannot clobber subsequent engine state.
-    func cancelAndInvalidate() {
-        let active: Task<Void, Never>? = lock.withLock {
-            sequence &+= 1
-            let current = task
-            task = nil
-            return current
-        }
-        active?.cancel()
-    }
-
-    func isCurrent(_ seq: UInt64) -> Bool {
-        lock.withLock { sequence == seq }
-    }
-
-    func clearIfCurrent(_ seq: UInt64) {
-        lock.withLock {
-            if sequence == seq {
-                finishedSequence = seq
-                task = nil
+    /// Waits until ticket `id` owns the active turn.
+    /// Returns `true` if `id` is `active` (in which case the caller MUST call `finishRun(id)`
+    /// in `defer`, even if cancelled), or `false` if the ticket was cancelled while waiting.
+    func waitForTurn(_ id: UInt64) async -> Bool {
+        let immediate: Bool? = lock.withLock {
+            // Check `active?.id == id` BEFORE `entry.cancelled`: if this ticket already
+            // owns `active` (even if cancelled right before/after promotion), it MUST
+            // return `true` so its `defer` runs `finishRun(id)` and advances the queue.
+            if active?.id == id {
+                return true
             }
+            guard let entry = entries[id], !entry.cancelled else {
+                return false
+            }
+            return nil
         }
+        if let immediate {
+            return immediate
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                let resumeNow: Bool? = lock.withLock {
+                    if active?.id == id {
+                        return true
+                    }
+                    guard let entry = entries[id], !entry.cancelled else {
+                        return false
+                    }
+                    entry.continuation = cont
+                    return nil
+                }
+                if let resumeNow {
+                    cont.resume(returning: resumeNow)
+                }
+            }
+        } onCancel: {
+            self.cancelTicket(id)
+        }
+    }
+
+    /// Cancels a single ticket (from consumer cancellation / stream termination).
+    func cancelTicket(_ id: UInt64) {
+        let (contToResume, taskToCancel): (CheckedContinuation<Bool, Never>?, Task<Void, Never>?) = lock.withLock {
+            guard let entry = entries[id] else { return (nil, nil) }
+            entry.cancelled = true
+            if active?.id == id {
+                // Keep `active` occupied until the active task unwinds and calls `finishRun(id)`.
+                return (nil, entry.task)
+            }
+            entries.removeValue(forKey: id)
+            waiters.removeAll { $0.id == id }
+            let cont = entry.continuation
+            entry.continuation = nil
+            return (cont, entry.task)
+        }
+        contToResume?.resume(returning: false)
+        taskToCancel?.cancel()
+    }
+
+    /// Cancels and invalidates the active run (if any) plus every queued waiter.
+    func cancelAll() {
+        let (activeTask, cancelledWaiters): (
+            Task<Void, Never>?,
+            [(CheckedContinuation<Bool, Never>?, Task<Void, Never>?)]
+        ) = lock.withLock {
+            var activeTask: Task<Void, Never>? = nil
+            if let current = active {
+                current.cancelled = true
+                current.invalidated = true
+                activeTask = current.task
+            }
+            var drained: [(CheckedContinuation<Bool, Never>?, Task<Void, Never>?)] = []
+            drained.reserveCapacity(waiters.count)
+            for waiter in waiters {
+                waiter.cancelled = true
+                waiter.invalidated = true
+                entries.removeValue(forKey: waiter.id)
+                let cont = waiter.continuation
+                waiter.continuation = nil
+                drained.append((cont, waiter.task))
+            }
+            waiters.removeAll()
+            return (activeTask, drained)
+        }
+        activeTask?.cancel()
+        for (cont, task) in cancelledWaiters {
+            cont?.resume(returning: false)
+            task?.cancel()
+        }
+    }
+
+    /// Returns `true` only while `id` is the active, uncancelled, non-invalidated run.
+    func isValid(_ id: UInt64) -> Bool {
+        lock.withLock {
+            guard let current = active, current.id == id else { return false }
+            return !current.cancelled && !current.invalidated
+        }
+    }
+
+    /// Releases the active turn held by `id` and promotes the next live FIFO waiter (if any).
+    func finishRun(_ id: UInt64) -> (wasInvalidated: Bool, hasNextActive: Bool) {
+        let (wasInvalidated, hasNextActive, nextContinuation): (
+            Bool, Bool, CheckedContinuation<Bool, Never>?
+        ) = lock.withLock {
+            guard let current = active, current.id == id else {
+                return (true, active != nil, nil)
+            }
+            let invalidated = current.invalidated
+            entries.removeValue(forKey: id)
+            active = nil
+
+            while !waiters.isEmpty {
+                let candidate = waiters.removeFirst()
+                if candidate.cancelled {
+                    entries.removeValue(forKey: candidate.id)
+                    continue
+                }
+                active = candidate
+                let cont = candidate.continuation
+                candidate.continuation = nil
+                return (invalidated, true, cont)
+            }
+            return (invalidated, false, nil)
+        }
+        nextContinuation?.resume(returning: true)
+        return (wasInvalidated, hasNextActive)
     }
 }
 
@@ -766,24 +909,38 @@ extension InferenceEngine {
         return longest
     }
 
+    /// Stream generated tokens for `messages` using the currently loaded model.
+    ///
+    /// Concurrent `generate(...)` calls are serialized in FIFO call order so callers
+    /// (e.g. `ServerManager`, background extraction, interactive chat) never truncate each
+    /// other or overlap on the shared MLX `ModelContainer`. Cancelling a returned stream
+    /// cancels only that ticket; `stopGeneration()`, `unload()`, and `load(...)` cancel both
+    /// the active run and any queued waiters.
+    ///
+    /// - Important: Do not await a second `generate(...)` stream while still holding open an
+    ///   earlier `generate(...)` stream on the same task — under FIFO serialization, the
+    ///   nested call will wait for the outer stream to finish and deadlock.
     public nonisolated func generate(
         messages: [ChatMessage],
         config: GenerationConfig = .default
     ) -> AsyncStream<GenerationToken> {
-        let runID = activeGeneration.beginRun()
+        let runID = generationQueue.enqueue()
         return AsyncStream { continuation in
             let task = Task { @MainActor in
+                let acquired = await self.generationQueue.waitForTurn(runID)
+                guard acquired else {
+                    continuation.finish()
+                    return
+                }
                 defer {
-                    if self.activeGeneration.isCurrent(runID) {
-                        if case .generating = self.state {
-                            self.state = (self.container != nil ? self.currentModelId : nil)
-                                .map { .ready(modelId: $0) } ?? .idle
-                        }
-                        self.activeGeneration.clearIfCurrent(runID)
+                    let (wasInvalidated, hasNext) = self.generationQueue.finishRun(runID)
+                    if !wasInvalidated, !hasNext, case .generating = self.state {
+                        self.state = (self.container != nil ? self.currentModelId : nil)
+                            .map { .ready(modelId: $0) } ?? .idle
                     }
                     continuation.finish()
                 }
-                guard !Task.isCancelled, self.activeGeneration.isCurrent(runID),
+                guard !Task.isCancelled, self.generationQueue.isValid(runID),
                       let container = self.container else {
                     return
                 }
@@ -798,7 +955,9 @@ extension InferenceEngine {
                     return
                 }
 
-                self.state = .generating
+                if self.state != .generating {
+                    self.state = .generating
+                }
 
                 do {
                     var finalMessages: [[String: String]] = []
@@ -887,7 +1046,7 @@ extension InferenceEngine {
                         additionalContext: additionalContext
                     )
                     let lmInput = try await container.prepare(input: userInput)
-                    guard !Task.isCancelled, self.activeGeneration.isCurrent(runID) else { return }
+                    guard !Task.isCancelled, self.generationQueue.isValid(runID) else { return }
                     
                     // Use the real token count from the prepared LMInput rather than
                     // a character-length heuristic (which was consistently off by 2–3×
@@ -900,8 +1059,9 @@ extension InferenceEngine {
                     // TurboKV: enable 3-bit PolarQuant+QJL on every KVCacheSimple cache layer.
                     // KVCacheSimple is a cache object (not a neural-network Module), so we
                     // iterate the cache array — mirroring the pattern in Server.swift.
-                    let cache = try await container.perform { ctx in try ctx.model.newCache(parameters: params) }
-                    guard !Task.isCancelled, self.activeGeneration.isCurrent(runID) else { return }
+                    let generateParams = params
+                    let cache = try await container.perform { ctx in try ctx.model.newCache(parameters: generateParams) }
+                    guard !Task.isCancelled, self.generationQueue.isValid(runID) else { return }
                     if config.turboKV {
                         for layer in cache {
                             if let simple = layer as? KVCacheSimple {
@@ -911,89 +1071,132 @@ extension InferenceEngine {
                         print("[InferenceEngine] TurboKV enabled for this request")
                     }
 
-                    let stream: AsyncStream<Generation> = try await container.perform { ctx in
+                    let handle: GenerationTaskHandle = try await container.perform { ctx in
+                        let inlineContext = ctx.withInlineReasoning
                         // MTP speculative decoding path: use MTPTokenIterator when
                         //   1. The config requests MTP (enableMTP=true)
                         //   2. The loaded model conforms to MTPLanguageModel
-                        if config.enableMTP, ctx.model is (any MTPLanguageModel) {
-                            return try MLXLMCommon.generateMTP(
+                        if config.enableMTP, let mtpModel = inlineContext.model as? (any MTPLanguageModel) {
+                            let iterator = try MTPTokenIterator(
                                 input: lmInput,
+                                model: mtpModel,
                                 cache: cache,
-                                parameters: params,
-                                context: ctx.withInlineReasoning,
+                                parameters: generateParams,
                                 numMTPTokens: config.numMTPTokens
                             )
-                        } else {
-                            return try MLXLMCommon.generate(
-                                input: lmInput,
-                                cache: cache,
-                                parameters: params,
-                                context: ctx.withInlineReasoning
+                            let (stream, producerTask) = MLXLMCommon.generateTask(
+                                promptTokenCount: baseTokens,
+                                modelConfiguration: inlineContext.configuration,
+                                tokenizer: inlineContext.tokenizer,
+                                iterator: iterator,
+                                toolCallPolicy: generateParams.toolCallPolicy,
+                                reasoningPrimedInside: false
                             )
+                            return GenerationTaskHandle(stream: stream, producerTask: producerTask)
+                        } else if let diffusionModel = inlineContext.model as? (any BlockDiffusionLanguageModel) {
+                            let iterator = try BlockDiffusionTokenIterator(
+                                input: lmInput,
+                                model: diffusionModel,
+                                cache: cache,
+                                parameters: generateParams
+                            )
+                            let (stream, producerTask) = MLXLMCommon.generateTask(
+                                promptTokenCount: baseTokens,
+                                modelConfiguration: inlineContext.configuration,
+                                tokenizer: inlineContext.tokenizer,
+                                iterator: iterator,
+                                toolCallPolicy: generateParams.toolCallPolicy,
+                                reasoningPrimedInside: false
+                            )
+                            return GenerationTaskHandle(stream: stream, producerTask: producerTask)
+                        } else {
+                            let iterator = try TokenIterator(
+                                input: lmInput,
+                                model: inlineContext.model,
+                                cache: cache,
+                                parameters: generateParams
+                            )
+                            let (stream, producerTask) = MLXLMCommon.generateTask(
+                                promptTokenCount: baseTokens,
+                                modelConfiguration: inlineContext.configuration,
+                                tokenizer: inlineContext.tokenizer,
+                                iterator: iterator,
+                                toolCallPolicy: generateParams.toolCallPolicy,
+                                reasoningPrimedInside: false
+                            )
+                            return GenerationTaskHandle(stream: stream, producerTask: producerTask)
                         }
                     }
 
                     var mtpAcceptanceRate: Double? = nil
 
-                    for await generation in stream {
-                        guard !Task.isCancelled, self.activeGeneration.isCurrent(runID) else { break }
+                    if !Task.isCancelled, self.generationQueue.isValid(runID) {
+                        for await generation in handle.stream {
+                            guard !Task.isCancelled, self.generationQueue.isValid(runID) else { break }
 
-                        if case .chunk(let text, tokenId: _) = generation {
-                            // Record time-to-first-token on the very first chunk
-                            if firstTokenDate == nil {
-                                firstTokenDate = Date()
-                            }
-
-                            tokenCount += 1
-
-                            // Update the UI token counter periodically to save CPU
-                            if tokenCount % 10 == 0 {
-                                self.activeContextTokens = baseTokens + tokenCount
-                            }
-
-                            // Hard-stop constraint for Gemma 2/3 and DeepSeek MoE bounds since MLX fails to parse multi-array JSON eos_token_id manifests.
-                            // Hold any ambiguous stop-marker prefix across chunks so split markers never leak,
-                            // trim at the earliest marker (dropping trailing text), and never yield empty chunks.
-                            let candidate = heldStopTail + text
-                            if let stopRange = Self.earliestStopMarkerRange(in: candidate) {
-                                let beforeStop = String(candidate[..<stopRange.lowerBound])
-                                heldStopTail = ""
-                                stoppedByMarker = true
-                                emitText(beforeStop)
-                                break
-                            }
-
-                            let holdLen = Self.pendingStopMarkerPrefixLength(candidate)
-                            let releasable = String(candidate.dropLast(holdLen))
-                            heldStopTail = String(candidate.suffix(holdLen))
-                            emitText(releasable)
-
-                            if tokenCount >= config.maxTokens {
-                                if !heldStopTail.isEmpty {
-                                    emitText(heldStopTail)
-                                    heldStopTail = ""
+                            if case .chunk(let text, tokenId: _) = generation {
+                                // Record time-to-first-token on the very first chunk
+                                if firstTokenDate == nil {
+                                    firstTokenDate = Date()
                                 }
-                                break
-                            }
-                        } else if case .info(let info) = generation {
-                            // `proposedDraftTokens`/`acceptedDraftTokens` are `Int?` as of
-                            // mlx-swift-lm 348ff97 (nil for non-MTP iterators, renamed from
-                            // the previously non-optional `totalDraftTokens`/`acceptedDraftTokens`).
-                            if let proposed = info.proposedDraftTokens, proposed > 0,
-                                let accepted = info.acceptedDraftTokens
-                            {
-                                mtpAcceptanceRate = Double(accepted) / Double(proposed)
+
+                                tokenCount += 1
+
+                                // Update the UI token counter periodically to save CPU
+                                if tokenCount % 10 == 0 {
+                                    self.activeContextTokens = baseTokens + tokenCount
+                                }
+
+                                // Hard-stop constraint for Gemma 2/3 and DeepSeek MoE bounds since MLX fails to parse multi-array JSON eos_token_id manifests.
+                                // Hold any ambiguous stop-marker prefix across chunks so split markers never leak,
+                                // trim at the earliest marker (dropping trailing text), and never yield empty chunks.
+                                let candidate = heldStopTail + text
+                                if let stopRange = Self.earliestStopMarkerRange(in: candidate) {
+                                    let beforeStop = String(candidate[..<stopRange.lowerBound])
+                                    heldStopTail = ""
+                                    stoppedByMarker = true
+                                    emitText(beforeStop)
+                                    break
+                                }
+
+                                let holdLen = Self.pendingStopMarkerPrefixLength(candidate)
+                                let releasable = String(candidate.dropLast(holdLen))
+                                heldStopTail = String(candidate.suffix(holdLen))
+                                emitText(releasable)
+
+                                if tokenCount >= config.maxTokens {
+                                    if !heldStopTail.isEmpty {
+                                        emitText(heldStopTail)
+                                        heldStopTail = ""
+                                    }
+                                    break
+                                }
+                            } else if case .info(let info) = generation {
+                                // `proposedDraftTokens`/`acceptedDraftTokens` are `Int?` as of
+                                // mlx-swift-lm 348ff97 (nil for non-MTP iterators, renamed from
+                                // the previously non-optional `totalDraftTokens`/`acceptedDraftTokens`).
+                                if let proposed = info.proposedDraftTokens, proposed > 0,
+                                    let accepted = info.acceptedDraftTokens
+                                {
+                                    mtpAcceptanceRate = Double(accepted) / Double(proposed)
+                                }
                             }
                         }
                     }
 
-                    if !Task.isCancelled, self.activeGeneration.isCurrent(runID), !stoppedByMarker, !heldStopTail.isEmpty {
+                    // Ensure the MLX producer task has exited and synchronized its execution
+                    // stream before `defer` advances the FIFO queue to the next caller, so
+                    // model/cache access never overlaps even immediately after cancellation.
+                    handle.producerTask.cancel()
+                    await handle.producerTask.value
+
+                    if !Task.isCancelled, self.generationQueue.isValid(runID), !stoppedByMarker, !heldStopTail.isEmpty {
                         emitText(heldStopTail)
                         heldStopTail = ""
                     }
 
                     // ── Publish metrics for the completed turn ───────────────
-                    if !Task.isCancelled, self.activeGeneration.isCurrent(runID) {
+                    if !Task.isCancelled, self.generationQueue.isValid(runID) {
                         let totalElapsed = Date().timeIntervalSince(generationStart)
                         let ttft = firstTokenDate.map { $0.timeIntervalSince(generationStart) } ?? 0
                         // Prefill throughput: prompt tokens / time-to-first-token
@@ -1013,16 +1216,16 @@ extension InferenceEngine {
                         )
                     }
                 } catch is CancellationError {
-                    // Cancelled by stopGeneration(), unload(), consumer break, or a newer generate().
+                    // Cancelled by stopGeneration(), unload(), load(), or consumer termination.
                 } catch let ssdError as SSDStreamingError {
-                    guard self.activeGeneration.isCurrent(runID) else { return }
+                    guard self.generationQueue.isValid(runID) else { return }
                     // Corrupted/truncated safetensors — surface a clear, actionable error
                     let msg = "Model weights are corrupted or incomplete. Please re-download the model."
                     print("[InferenceEngine] SSD Streaming Error: \(ssdError.localizedDescription)")
                     continuation.yield(GenerationToken(text: "\n\n[Error: \(msg)]"))
                     self.markModelCorrupted(modelId: self.currentModelId, message: msg)
                 } catch {
-                    guard self.activeGeneration.isCurrent(runID) else { return }
+                    guard self.generationQueue.isValid(runID) else { return }
                     // Check if the generic error is also an SSD streaming issue
                     if Self.isModelCorruptionError(error) {
                         let msg = "Model weights are corrupted or incomplete. Please re-download the model."
@@ -1031,24 +1234,29 @@ extension InferenceEngine {
                     continuation.yield(GenerationToken(text: "\n\n[Error: \(error.localizedDescription)]"))
                 }
 
-                guard self.activeGeneration.isCurrent(runID) else { return }
+                guard self.generationQueue.isValid(runID) else { return }
                 if let latchedError = SSDStreamingErrorLatch.shared.consume() {
                     let msg = "Model weights are corrupted or incomplete. Please re-download the model."
                     print("[InferenceEngine] Latched SSD error after generation: \(latchedError.localizedDescription)")
                     self.markModelCorrupted(modelId: self.currentModelId, message: msg)
                 }
                 // State restoration from `.generating` back to `.ready`/`.idle` happens
-                // uniformly in `defer` above so early returns (prepare-phase cancellation,
-                // maxTokens <= 0, thermal pause, or pre-start cancellation) never leave
-                // the engine stuck in `.generating`.
+                // uniformly in `defer` above once the FIFO queue drains so early returns
+                // (prepare-phase cancellation, maxTokens <= 0, thermal pause, or post-
+                // promotion cancellation) never leave the engine stuck in `.generating`
+                // and back-to-back queued runs never flicker to `.ready`.
             }
-            activeGeneration.install(task, for: runID)
-            continuation.onTermination = { _ in task.cancel() }
+            generationQueue.install(task, for: runID)
+            continuation.onTermination = { [generationQueue] termination in
+                if case .cancelled = termination {
+                    generationQueue.cancelTicket(runID)
+                }
+            }
         }
     }
 
     public func stopGeneration() {
-        activeGeneration.cancelAndInvalidate()
+        generationQueue.cancelAll()
         if case .generating = state, let id = currentModelId, container != nil {
             state = .ready(modelId: id)
         }

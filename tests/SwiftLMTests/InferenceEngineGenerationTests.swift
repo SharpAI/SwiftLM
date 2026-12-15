@@ -1,11 +1,12 @@
 import XCTest
+import Combine
 import Foundation
 import MLX
 import MLXNN
 import MLXLMCommon
 @testable import MLXInferenceCore
 
-// MARK: - InferenceEngine.generate() lifecycle, cancellation, seeding, maxTokens, and stop markers
+// MARK: - InferenceEngine.generate() lifecycle, FIFO queueing, cancellation, seeding, maxTokens, and stop markers
 //
 // Exercises the real `InferenceEngine.generate(...)`, `stopGeneration()`, `unload()`, and
 // `load(...)` flows end-to-end against a tiny in-memory `ModelContainer` (no downloads or
@@ -17,6 +18,9 @@ import MLXLMCommon
 //   4. `stopGeneration()` never overwrites `.error(...)` with `.ready(...)` after a failed load.
 //   5. Stop markers trim trailing text in the same chunk, hold split prefixes across chunks,
 //      flush non-matching held tails at EOF, and never emit empty `GenerationToken` chunks.
+//   6. Concurrent `generate()` calls serialize in strict FIFO call order without overlapping
+//      model execution, support single-stream and global cancellation, and keep `.generating`
+//      without flicker until the queue drains.
 final class InferenceEngineGenerationTests: XCTestCase {
 
     // MARK: - In-memory test doubles
@@ -69,31 +73,32 @@ final class InferenceEngineGenerationTests: XCTestCase {
     private final class AsyncGate: @unchecked Sendable {
         private let lock = NSLock()
         private var entered = false
-        private var enterWaiter: CheckedContinuation<Void, Never>?
         private var released = false
         private var releaseWaiter: CheckedContinuation<Void, Never>?
 
-        func waitUntilEntered() async {
-            await withCheckedContinuation { cont in
-                let alreadyEntered: Bool = lock.withLock {
-                    if entered { return true }
-                    enterWaiter = cont
-                    return false
+        func waitUntilEntered(
+            timeoutNanoseconds: UInt64 = 5_000_000_000,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async {
+            let step: UInt64 = 5_000_000
+            var elapsed: UInt64 = 0
+            while elapsed < timeoutNanoseconds {
+                if lock.withLock({ entered }) {
+                    return
                 }
-                if alreadyEntered {
-                    cont.resume()
-                }
+                try? await Task.sleep(nanoseconds: step)
+                elapsed += step
+            }
+            if !lock.withLock({ entered }) {
+                XCTFail("Timed out waiting for AsyncGate entry", file: file, line: line)
             }
         }
 
         func signalEnteredAndWaitForRelease() async {
-            let waiterToResume: CheckedContinuation<Void, Never>? = lock.withLock {
+            lock.withLock {
                 entered = true
-                let w = enterWaiter
-                enterWaiter = nil
-                return w
             }
-            waiterToResume?.resume()
 
             await withCheckedContinuation { cont in
                 let alreadyReleased: Bool = lock.withLock {
@@ -129,13 +134,61 @@ final class InferenceEngineGenerationTests: XCTestCase {
         }
     }
 
+    /// Thread-safe event log for asserting strict FIFO execution order across runs.
+    private final class EventLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _events: [String] = []
+
+        func append(_ event: String) {
+            lock.withLock { _events.append(event) }
+        }
+
+        var events: [String] {
+            lock.withLock { _events }
+        }
+    }
+
+    /// Processor that records the incoming user message content on every `prepare(input:)`
+    /// call and optionally gates the first matching prompt so tests can observe queued waiters.
+    private struct PromptRecordingProcessor: UserInputProcessor {
+        let log: EventLog
+        let gatedPrompt: String?
+        let gate: AsyncGate?
+
+        init(log: EventLog, gatedPrompt: String? = nil, gate: AsyncGate? = nil) {
+            self.log = log
+            self.gatedPrompt = gatedPrompt
+            self.gate = gate
+        }
+
+        func prepare(input: UserInput) async throws -> LMInput {
+            let label: String
+            switch input.prompt {
+            case .messages(let messages):
+                label = (messages.last?["content"] as? String) ?? ""
+            case .chat(let messages):
+                label = messages.last?.content ?? ""
+            case .text(let text):
+                label = text
+            }
+            log.append("prepare:\(label)")
+            if let gatedPrompt, label == gatedPrompt, let gate {
+                await gate.signalEnteredAndWaitForRelease()
+            }
+            return LMInput(tokens: MLXArray([Int32(1), Int32(2)]))
+        }
+    }
+
     /// Tiny in-memory LanguageModel with configurable logit mode:
     /// - `.uniform`: flat zero logits over `vocabSize` (pure RNG draw, exercises `params.seed`)
     /// - `.sequence([Int])`: deterministic one-hot logits emitting each token ID in order
+    /// - `.perRun([[Int]])`: distinct token sequence selected per `newCache` call, resilient to
+    ///   pipelined lookahead steps across queued runs.
     private final class MockLanguageModel: Module, LanguageModel, @unchecked Sendable {
         enum Mode {
             case uniform
             case sequence([Int], repeatLast: Bool)
+            case perRun([[Int]])
         }
 
         let vocabSize: Int
@@ -144,9 +197,21 @@ final class InferenceEngineGenerationTests: XCTestCase {
         let onNewCache: (@Sendable () -> Void)?
         private let lock = NSLock()
         private var _forwardCount = 0
+        private var _activeForwards = 0
+        private var _maxConcurrentForwards = 0
+        private var _newCacheCount = 0
+        private var _stepInRun = 0
 
         var forwardCount: Int {
             lock.withLock { _forwardCount }
+        }
+
+        var maxConcurrentForwardCalls: Int {
+            lock.withLock { _maxConcurrentForwards }
+        }
+
+        var newCacheCount: Int {
+            lock.withLock { _newCacheCount }
         }
 
         init(
@@ -169,18 +234,34 @@ final class InferenceEngineGenerationTests: XCTestCase {
         }
 
         func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            lock.withLock {
+                _newCacheCount += 1
+                _stepInRun = 0
+            }
             onNewCache?()
             return [KVCacheSimple()]
         }
 
         func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-            if stepDelaySeconds > 0 {
-                Thread.sleep(forTimeInterval: stepDelaySeconds)
-            }
-            let stepIndex: Int = lock.withLock {
+            let (stepIndex, runIndex, stepInRun): (Int, Int, Int) = lock.withLock {
+                _activeForwards += 1
+                if _activeForwards > _maxConcurrentForwards {
+                    _maxConcurrentForwards = _activeForwards
+                }
                 let current = _forwardCount
                 _forwardCount += 1
-                return current
+                let currentRun = max(0, _newCacheCount - 1)
+                let currentRunStep = _stepInRun
+                _stepInRun += 1
+                return (current, currentRun, currentRunStep)
+            }
+            defer {
+                lock.withLock {
+                    _activeForwards -= 1
+                }
+            }
+            if stepDelaySeconds > 0 {
+                Thread.sleep(forTimeInterval: stepDelaySeconds)
             }
             let seqLen = inputs.dim(-1)
             if let kv = cache?.first as? KVCacheSimple {
@@ -199,6 +280,19 @@ final class InferenceEngineGenerationTests: XCTestCase {
                     targetID = last
                 } else {
                     targetID = 0
+                }
+                var values = [Float](repeating: -10.0, count: seqLen * vocabSize)
+                for pos in 0 ..< seqLen {
+                    values[pos * vocabSize + targetID] = 10.0
+                }
+                return MLXArray(values).reshaped(1, seqLen, vocabSize)
+            case .perRun(let sequences):
+                let ids = runIndex < sequences.count ? sequences[runIndex] : (sequences.last ?? [0])
+                let targetID: Int
+                if stepInRun < ids.count {
+                    targetID = ids[stepInRun]
+                } else {
+                    targetID = ids.last ?? 0
                 }
                 var values = [Float](repeating: -10.0, count: seqLen * vocabSize)
                 for pos in 0 ..< seqLen {
@@ -496,39 +590,79 @@ final class InferenceEngineGenerationTests: XCTestCase {
         }
     }
 
-    // MARK: - 6. Superseding generate() cancels previous run cleanly
+    // MARK: - 6. FIFO serialization of concurrent generate() calls
 
     @MainActor
-    func testSupersedingGenerateCancelsPreviousRunWithoutClobberingState() async {
+    func testConcurrentGenerateCallsQueueInFIFOOrderWithoutOverlap() async {
+        let log = EventLog()
         let model = MockLanguageModel(
             vocabSize: 16,
-            mode: .sequence([1], repeatLast: true),
+            mode: .perRun([[1], [2], [3]]),
             stepDelaySeconds: 0.005
         )
-        let engine = makeEngine(model: model, table: [1: "x"])
-
-        let firstStream = engine.generate(
-            messages: [.user("first")],
-            config: GenerationConfig(maxTokens: 200, temperature: 0.0)
+        let engine = makeEngine(
+            model: model,
+            table: [1: "a", 2: "b", 3: "c"],
+            processor: PromptRecordingProcessor(log: log)
         )
-        var firstCount = 0
-        var secondOutput = ""
 
-        for await _ in firstStream {
-            firstCount += 1
-            if firstCount == 2 {
-                let secondStream = engine.generate(
-                    messages: [.user("second")],
-                    config: GenerationConfig(maxTokens: 3, temperature: 0.0)
-                )
-                for await tok in secondStream {
-                    secondOutput += tok.text
-                }
+        // Acquire all three streams synchronously in call order 1 -> 2 -> 3.
+        let stream1 = engine.generate(
+            messages: [.user("first")],
+            config: GenerationConfig(maxTokens: 3, temperature: 0.0)
+        )
+        let stream2 = engine.generate(
+            messages: [.user("second")],
+            config: GenerationConfig(maxTokens: 3, temperature: 0.0)
+        )
+        let stream3 = engine.generate(
+            messages: [.user("third")],
+            config: GenerationConfig(maxTokens: 3, temperature: 0.0)
+        )
+
+        // Start consumers in reverse order (3 -> 2 -> 1) to prove FIFO follows
+        // `generate()` call order rather than consumer iteration order.
+        let consumer3 = Task {
+            var out = ""
+            for await tok in stream3 {
+                out += tok.text
             }
+            log.append("done:third")
+            return out
+        }
+        let consumer2 = Task {
+            var out = ""
+            for await tok in stream2 {
+                out += tok.text
+            }
+            log.append("done:second")
+            return out
+        }
+        let consumer1 = Task {
+            var out = ""
+            for await tok in stream1 {
+                out += tok.text
+            }
+            log.append("done:first")
+            return out
         }
 
-        XCTAssertLessThan(firstCount, 20, "starting a second generate() must cancel the first")
-        XCTAssertEqual(secondOutput, "xxx")
+        let out1 = await consumer1.value
+        let out2 = await consumer2.value
+        let out3 = await consumer3.value
+
+        XCTAssertEqual(out1, "aaa", "first concurrent caller must receive its full output")
+        XCTAssertEqual(out2, "bbb", "second queued caller must receive its full output")
+        XCTAssertEqual(out3, "ccc", "third queued caller must receive its full output")
+        XCTAssertEqual(
+            log.events.filter { $0.hasPrefix("prepare:") },
+            ["prepare:first", "prepare:second", "prepare:third"],
+            "concurrent generate() calls must execute in strict FIFO call order"
+        )
+        XCTAssertEqual(
+            model.maxConcurrentForwardCalls, 1,
+            "model forward passes must never overlap across queued runs"
+        )
         XCTAssertEqual(engine.state, .ready(modelId: "mock/model"))
     }
 
@@ -612,7 +746,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
     }
 
     @MainActor
-    func testSupersedingGenerateWithZeroMaxTokensRestoresReadyState() async {
+    func testQueuedGenerateWithZeroMaxTokensRestoresReadyState() async {
         let model = MockLanguageModel(
             vocabSize: 16,
             mode: .sequence([1], repeatLast: true),
@@ -622,79 +756,403 @@ final class InferenceEngineGenerationTests: XCTestCase {
 
         let firstStream = engine.generate(
             messages: [.user("first")],
-            config: GenerationConfig(maxTokens: 200, temperature: 0.0)
+            config: GenerationConfig(maxTokens: 4, temperature: 0.0)
         )
-        var firstCount = 0
-        var secondCount = 0
+        // Run B queues behind Run A and exits early via `maxTokens <= 0` (e.g. ServerManager max_tokens=0).
+        let secondStream = engine.generate(
+            messages: [.user("zero")],
+            config: GenerationConfig(maxTokens: 0, temperature: 0.0)
+        )
 
-        for await _ in firstStream {
-            firstCount += 1
-            if firstCount == 2 {
-                XCTAssertEqual(engine.state, .generating)
-                // Run B supersedes Run A and exits early via `maxTokens <= 0` (e.g. ServerManager max_tokens=0).
-                let secondStream = engine.generate(
-                    messages: [.user("zero")],
-                    config: GenerationConfig(maxTokens: 0, temperature: 0.0)
-                )
-                for await _ in secondStream {
-                    secondCount += 1
-                }
+        let firstTask = Task {
+            var out = ""
+            for await tok in firstStream {
+                out += tok.text
             }
+            return out
         }
+        let secondTask = Task {
+            var count = 0
+            for await _ in secondStream {
+                count += 1
+            }
+            return count
+        }
+
+        let firstOutput = await firstTask.value
+        let secondCount = await secondTask.value
 
         for _ in 0 ..< 20 where engine.state == .generating {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
 
+        XCTAssertEqual(firstOutput, "xxxx", "active run must finish intact before queued zero-token run exits")
         XCTAssertEqual(secondCount, 0)
-        XCTAssertLessThan(firstCount, 20, "superseding run must cancel Run A")
+        XCTAssertEqual(model.newCacheCount, 1, "zero-maxTokens queued run must not allocate cache or run model")
         XCTAssertEqual(
             engine.state, .ready(modelId: "mock/model"),
-            "an early-exiting superseding run (maxTokens <= 0) must restore .ready"
+            "an early-exiting queued run (maxTokens <= 0) must restore .ready"
         )
     }
 
     @MainActor
-    func testSupersedingGenerateCancelledBeforeStartRestoresReadyState() async {
+    func testCancellingQueuedStreamLeavesRunningGenerationIntactAndNeverRunsModel() async {
+        // Part A: cancel a waiter mid-wait while Run 1 is gated in prepare(); verify the cancelled
+        // waiter finishes immediately without waiting for Run 1, never runs prepare/model, and
+        // Run 1 + Run 3 both complete in FIFO order.
+        let gate = AsyncGate()
+        let log = EventLog()
         let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .perRun([[1], [2]]),
+            stepDelaySeconds: 0.003
+        )
+        let engine = makeEngine(
+            model: model,
+            table: [1: "a", 2: "b"],
+            processor: PromptRecordingProcessor(log: log, gatedPrompt: "first", gate: gate)
+        )
+
+        let stream1 = engine.generate(
+            messages: [.user("first")],
+            config: GenerationConfig(maxTokens: 4, temperature: 0.0)
+        )
+        let stream2 = engine.generate(
+            messages: [.user("cancelled-waiter")],
+            config: GenerationConfig(maxTokens: 8, temperature: 0.0)
+        )
+        let stream3 = engine.generate(
+            messages: [.user("third")],
+            config: GenerationConfig(maxTokens: 3, temperature: 0.0)
+        )
+
+        let consumer1 = Task {
+            var out = ""
+            for await tok in stream1 { out += tok.text }
+            return out
+        }
+        let consumer2 = Task {
+            var count = 0
+            for await _ in stream2 { count += 1 }
+            return count
+        }
+        let consumer3 = Task {
+            var out = ""
+            for await tok in stream3 { out += tok.text }
+            return out
+        }
+
+        await gate.waitUntilEntered()
+        XCTAssertEqual(engine.state, .generating)
+
+        // Cancel Run 2 while Run 1 is still blocked on the gate.
+        consumer2.cancel()
+        let cancelledCount = await consumer2.value
+        XCTAssertEqual(cancelledCount, 0, "cancelling a queued waiter must finish immediately with 0 tokens")
+        XCTAssertEqual(engine.state, .generating, "cancelling a queued waiter must leave active Run 1 in .generating")
+
+        // Release Run 1; Run 1 and Run 3 must both finish completely, and Run 2 must never run.
+        gate.release()
+        let out1 = await consumer1.value
+        let out3 = await consumer3.value
+
+        XCTAssertEqual(out1, "aaaa", "cancelling a queued waiter must not disturb active Run 1")
+        XCTAssertEqual(out3, "bbb", "later queued Run 3 must run after Run 1 completes")
+        XCTAssertEqual(
+            log.events, ["prepare:first", "prepare:third"],
+            "cancelled queued waiter must never enter prepare() or run the model"
+        )
+        XCTAssertEqual(model.newCacheCount, 2)
+        XCTAssertEqual(model.maxConcurrentForwardCalls, 1)
+        XCTAssertEqual(engine.state, .ready(modelId: "mock/model"))
+
+        // Part B: queued stream whose consumer is already cancelled before iteration starts.
+        let model2 = MockLanguageModel(
             vocabSize: 16,
             mode: .sequence([1], repeatLast: true),
             stepDelaySeconds: 0.005
         )
-        let engine = makeEngine(model: model, table: [1: "x"])
-
-        let firstStream = engine.generate(
-            messages: [.user("first")],
-            config: GenerationConfig(maxTokens: 200, temperature: 0.0)
+        let engine2 = makeEngine(model: model2, table: [1: "x"])
+        let activeStream = engine2.generate(
+            messages: [.user("active")],
+            config: GenerationConfig(maxTokens: 4, temperature: 0.0)
         )
-        var firstCount = 0
-
-        for await _ in firstStream {
-            firstCount += 1
-            if firstCount == 2 {
-                XCTAssertEqual(engine.state, .generating)
-                // Start Run B while MainActor is currently executing this frame, and cancel its
-                // stream from an already-cancelled detached consumer before Run B's MainActor task starts.
-                let secondStream = engine.generate(
-                    messages: [.user("cancelled-before-start")],
-                    config: GenerationConfig(maxTokens: 16, temperature: 0.0)
-                )
-                let cancelledConsumer = Task.detached {
-                    withUnsafeCurrentTask { $0?.cancel() }
-                    for await _ in secondStream {}
-                }
-                await cancelledConsumer.value
-            }
+        let preCancelledStream = engine2.generate(
+            messages: [.user("pre-cancelled")],
+            config: GenerationConfig(maxTokens: 16, temperature: 0.0)
+        )
+        let preCancelledConsumer = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            var count = 0
+            for await _ in preCancelledStream { count += 1 }
+            return count
+        }
+        let activeConsumer = Task {
+            var out = ""
+            for await tok in activeStream { out += tok.text }
+            return out
         }
 
-        for _ in 0 ..< 20 where engine.state == .generating {
+        let preCancelledCount = await preCancelledConsumer.value
+        let activeOutput = await activeConsumer.value
+        for _ in 0 ..< 20 where engine2.state == .generating {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
 
-        XCTAssertLessThan(firstCount, 20, "superseding run must cancel Run A")
+        XCTAssertEqual(preCancelledCount, 0)
+        XCTAssertEqual(activeOutput, "xxxx", "a pre-cancelled queued waiter must not cancel the active run")
+        XCTAssertEqual(model2.newCacheCount, 1, "pre-cancelled queued waiter must never touch the model")
+        XCTAssertEqual(engine2.state, .ready(modelId: "mock/model"))
+    }
+
+    @MainActor
+    func testCancellingActiveStreamAdvancesQueueWithoutModelOverlap() async {
+        // Part A: consumer cancels active Run 1 mid-step while Run 2 is queued.
+        // The 20 ms step delay makes any concurrent entry into MockLanguageModel.callAsFunction
+        // fail `maxConcurrentForwardCalls == 1` deterministically.
+        let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .perRun([[1], [2]]),
+            stepDelaySeconds: 0.02
+        )
+        let engine = makeEngine(model: model, table: [1: "a", 2: "b"])
+
+        let stream1 = engine.generate(
+            messages: [.user("first")],
+            config: GenerationConfig(maxTokens: 50, temperature: 0.0)
+        )
+        let stream2 = engine.generate(
+            messages: [.user("second")],
+            config: GenerationConfig(maxTokens: 4, temperature: 0.0)
+        )
+
+        let consumer1 = Task {
+            var count = 0
+            for await _ in stream1 {
+                count += 1
+                if count == 1 { break }
+            }
+            return count
+        }
+        let consumer2 = Task {
+            var out = ""
+            for await tok in stream2 {
+                out += tok.text
+            }
+            return out
+        }
+
+        let firstCount = await consumer1.value
+        let secondOutput = await consumer2.value
+
+        XCTAssertEqual(firstCount, 1)
+        XCTAssertEqual(secondOutput, "bbbb", "queued Run 2 must run to completion after Run 1 is cancelled")
         XCTAssertEqual(
-            engine.state, .ready(modelId: "mock/model"),
-            "a superseding run cancelled before starting must restore .ready"
+            model.maxConcurrentForwardCalls, 1,
+            "Run 2 must wait for Run 1's MLX producer task to unwind before touching the model"
+        )
+        XCTAssertEqual(engine.state, .ready(modelId: "mock/model"))
+
+        // Part B: stopGeneration() mid-step followed immediately by a brand-new Run 3.
+        let model2 = MockLanguageModel(
+            vocabSize: 16,
+            mode: .perRun([[1], [2]]),
+            stepDelaySeconds: 0.02
+        )
+        let engine2 = makeEngine(model: model2, table: [1: "a", 2: "b"])
+
+        let runningStream = engine2.generate(
+            messages: [.user("stopped")],
+            config: GenerationConfig(maxTokens: 50, temperature: 0.0)
+        )
+        let stoppedGate = AsyncGate()
+        let runningConsumer = Task {
+            var count = 0
+            for await _ in runningStream {
+                count += 1
+                if count == 1 {
+                    await stoppedGate.signalEnteredAndWaitForRelease()
+                }
+            }
+            return count
+        }
+
+        await stoppedGate.waitUntilEntered()
+        // Immediately stop Run 1 while its pipelined MLX step is in flight, then enqueue Run 3.
+        engine2.stopGeneration()
+        stoppedGate.release()
+        let freshStream = engine2.generate(
+            messages: [.user("fresh")],
+            config: GenerationConfig(maxTokens: 4, temperature: 0.0)
+        )
+        let freshConsumer = Task {
+            var out = ""
+            for await tok in freshStream { out += tok.text }
+            return out
+        }
+
+        let stoppedCount = await runningConsumer.value
+        let freshOutput = await freshConsumer.value
+
+        XCTAssertLessThan(stoppedCount, 15, "stopGeneration() must terminate Run 1 early")
+        XCTAssertEqual(freshOutput, "bbbb", "post-stop generate() must complete all tokens")
+        XCTAssertEqual(
+            model2.maxConcurrentForwardCalls, 1,
+            "generate() immediately after stopGeneration() must not overlap unwinding Run 1"
+        )
+        XCTAssertEqual(engine2.state, .ready(modelId: "mock/model"))
+    }
+
+    @MainActor
+    func testStopGenerationUnloadAndLoadCancelRunningAndQueuedGenerations() async throws {
+        // Case A: stopGeneration() cancels both active Run 1 and queued Runs 2 & 3.
+        do {
+            let model = MockLanguageModel(
+                vocabSize: 16,
+                mode: .sequence([1], repeatLast: true),
+                stepDelaySeconds: 0.005
+            )
+            let engine = makeEngine(model: model, table: [1: "x"])
+
+            let s1 = engine.generate(messages: [.user("1")], config: GenerationConfig(maxTokens: 200, temperature: 0.0))
+            let s2 = engine.generate(messages: [.user("2")], config: GenerationConfig(maxTokens: 20, temperature: 0.0))
+            let s3 = engine.generate(messages: [.user("3")], config: GenerationConfig(maxTokens: 20, temperature: 0.0))
+
+            let c1 = Task { var n = 0; for await _ in s1 { n += 1 }; return n }
+            let c2 = Task { var n = 0; for await _ in s2 { n += 1 }; return n }
+            let c3 = Task { var n = 0; for await _ in s3 { n += 1 }; return n }
+
+            for _ in 0 ..< 100 where model.forwardCount == 0 {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(engine.state, .generating)
+
+            engine.stopGeneration()
+            let n1 = await c1.value
+            let n2 = await c2.value
+            let n3 = await c3.value
+
+            XCTAssertLessThan(n1, 30, "stopGeneration() must stop active Run 1")
+            XCTAssertEqual(n2, 0, "stopGeneration() must cancel queued Run 2 without running it")
+            XCTAssertEqual(n3, 0, "stopGeneration() must cancel queued Run 3 without running it")
+            XCTAssertEqual(model.newCacheCount, 1)
+            XCTAssertEqual(model.maxConcurrentForwardCalls, 1)
+            XCTAssertEqual(engine.state, .ready(modelId: "mock/model"))
+        }
+
+        // Case B: unload() cancels active Run 1 and queued Run 2, leaving .idle.
+        do {
+            let model = MockLanguageModel(
+                vocabSize: 16,
+                mode: .sequence([1], repeatLast: true),
+                stepDelaySeconds: 0.005
+            )
+            let engine = makeEngine(model: model, table: [1: "x"])
+
+            let s1 = engine.generate(messages: [.user("1")], config: GenerationConfig(maxTokens: 200, temperature: 0.0))
+            let s2 = engine.generate(messages: [.user("2")], config: GenerationConfig(maxTokens: 20, temperature: 0.0))
+
+            let c1 = Task { var n = 0; for await _ in s1 { n += 1 }; return n }
+            let c2 = Task { var n = 0; for await _ in s2 { n += 1 }; return n }
+
+            for _ in 0 ..< 100 where model.forwardCount == 0 {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(engine.state, .generating)
+
+            engine.unload()
+            let n1 = await c1.value
+            let n2 = await c2.value
+
+            XCTAssertLessThan(n1, 30)
+            XCTAssertEqual(n2, 0, "unload() must cancel queued waiters without running them")
+            XCTAssertEqual(model.newCacheCount, 1)
+            XCTAssertEqual(engine.state, .idle)
+            XCTAssertNil(engine.loadedModelId)
+        }
+
+        // Case C: load(otherDir) cancels active Run 1 and queued Run 2, preserving load .error.
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("swiftlm-queue-load-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            try "{}".write(to: tempDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+            let model = MockLanguageModel(
+                vocabSize: 16,
+                mode: .sequence([1], repeatLast: true),
+                stepDelaySeconds: 0.005
+            )
+            let engine = makeEngine(model: model, table: [1: "x"])
+
+            let s1 = engine.generate(messages: [.user("1")], config: GenerationConfig(maxTokens: 200, temperature: 0.0))
+            let s2 = engine.generate(messages: [.user("2")], config: GenerationConfig(maxTokens: 20, temperature: 0.0))
+
+            let c1 = Task { var n = 0; for await _ in s1 { n += 1 }; return n }
+            let c2 = Task { var n = 0; for await _ in s2 { n += 1 }; return n }
+
+            for _ in 0 ..< 100 where model.forwardCount == 0 {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(engine.state, .generating)
+
+            await engine.load(modelId: tempDir.path)
+            let n1 = await c1.value
+            let n2 = await c2.value
+
+            XCTAssertLessThan(n1, 30)
+            XCTAssertEqual(n2, 0, "load() must cancel queued waiters without running them")
+            XCTAssertEqual(model.newCacheCount, 1)
+            guard case .error = engine.state else {
+                return XCTFail("expected failed load() to preserve .error, got \(engine.state)")
+            }
+        }
+    }
+
+    @MainActor
+    func testStateStaysGeneratingAcrossQueuedRunsWithoutFlicker() async {
+        let model = MockLanguageModel(
+            vocabSize: 16,
+            mode: .perRun([[1], [2]]),
+            stepDelaySeconds: 0.005
+        )
+        let engine = makeEngine(model: model, table: [1: "a", 2: "b"])
+
+        var observedStates: [ModelState] = []
+        let cancellable = engine.$state.sink { state in
+            observedStates.append(state)
+        }
+        defer { cancellable.cancel() }
+
+        let s1 = engine.generate(
+            messages: [.user("first")],
+            config: GenerationConfig(maxTokens: 4, temperature: 0.0)
+        )
+        let s2 = engine.generate(
+            messages: [.user("second")],
+            config: GenerationConfig(maxTokens: 4, temperature: 0.0)
+        )
+
+        let c1 = Task { var out = ""; for await tok in s1 { out += tok.text }; return out }
+        let c2 = Task { var out = ""; for await tok in s2 { out += tok.text }; return out }
+
+        let out1 = await c1.value
+        let out2 = await c2.value
+
+        XCTAssertEqual(out1, "aaaa")
+        XCTAssertEqual(out2, "bbbb")
+        XCTAssertEqual(engine.state, .ready(modelId: "mock/model"))
+
+        // Deduplicate consecutive identical states to inspect actual state transitions.
+        var transitions: [ModelState] = []
+        for state in observedStates where transitions.last != state {
+            transitions.append(state)
+        }
+        XCTAssertEqual(
+            transitions,
+            [.ready(modelId: "mock/model"), .generating, .ready(modelId: "mock/model")],
+            "engine.state must remain .generating across queued runs without flickering to .ready in between"
         )
     }
 

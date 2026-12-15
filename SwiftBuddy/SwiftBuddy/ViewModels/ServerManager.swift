@@ -214,15 +214,6 @@ final class ServerManager: ObservableObject {
                     // JSON strings, but quotes/control chars in custom model names would break.
                     let escapedModelId = swiftBuddyJSONString(modelId)
 
-                    // Helper: JSON-safe escape for token text using JSONEncoder so ALL
-                    // control chars (U+0000–U+001F) are correctly escaped, not just \n/\r/\t.
-                    func jsonEscape(_ s: String) -> String {
-                        guard let data = try? JSONEncoder().encode(s),
-                              let raw = String(data: data, encoding: .utf8) else { return "\"\"" }
-                        // JSONEncoder wraps in outer quotes — strip them for inline interpolation
-                        return String(raw.dropFirst().dropLast())
-                    }
-
                     if streamRequested {
                         // ── SSE streaming ───────────────────────────────────
                         var sseHeaders = HTTPFields()
@@ -230,26 +221,22 @@ final class ServerManager: ObservableObject {
                         sseHeaders.append(HTTPField(name: HTTPField.Name("Cache-Control")!, value: "no-cache"))
                         sseHeaders.append(HTTPField(name: HTTPField.Name("X-Accel-Buffering")!, value: "no"))
 
-                        let sseStream = AsyncStream<ByteBuffer> { cont in
-                            Task {
-                                for await token in await engine.generate(messages: chatMessages, config: reqConfig) {
-                                    let chunk = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\(jsonEscape(token.text))\"},\"finish_reason\":null}]}"
-                                    cont.yield(ByteBuffer(string: "data: \(chunk)\n\n"))
-                                }
-                                cont.yield(ByteBuffer(string: "data: [DONE]\n\n"))
-                                cont.finish()
-                            }
-                        }
+                        let sseStream = Self.makeSSEStream(
+                            tokenStream: engine.generate(messages: chatMessages, config: reqConfig),
+                            reqId: reqId,
+                            created: created,
+                            escapedModelId: escapedModelId
+                        )
                         return Response(status: .ok, headers: sseHeaders,
                                         body: .init(asyncSequence: sseStream))
 
                     } else {
                         // ── Non-streaming: collect full response ────────────
                         var fullText = ""
-                        for await token in await engine.generate(messages: chatMessages, config: reqConfig) {
+                        for await token in engine.generate(messages: chatMessages, config: reqConfig) {
                             fullText += token.text
                         }
-                        let body = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\(jsonEscape(fullText))\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}"
+                        let body = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\(Self.jsonEscape(fullText))\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}"
                         return Response(status: .ok, headers: swiftBuddyJSONHeaders,
                                         body: .init(byteBuffer: ByteBuffer(string: body)))
                     }
@@ -300,6 +287,45 @@ final class ServerManager: ObservableObject {
     func restart(engine: InferenceEngine) {
         stop()
         start(engine: engine)
+    }
+
+    // JSON-safe escape for token text using JSONEncoder so ALL control chars
+    // (U+0000–U+001F) are correctly escaped, not just \n/\r/\t.
+    private nonisolated static func jsonEscape(_ s: String) -> String {
+        guard let data = try? JSONEncoder().encode(s),
+              let raw = String(data: data, encoding: .utf8) else { return "\"\"" }
+        // JSONEncoder wraps in outer quotes — strip them for inline interpolation
+        return String(raw.dropFirst().dropLast())
+    }
+
+    /// Wraps an `InferenceEngine` token stream as OpenAI-compatible SSE `ByteBuffer` chunks,
+    /// cancelling the consuming `Task` when the response stream terminates (e.g. client
+    /// disconnect) so the underlying FIFO queue ticket is released immediately instead of
+    /// blocking subsequent requests.
+    nonisolated static func makeSSEStream(
+        tokenStream: AsyncStream<GenerationToken>,
+        reqId: String,
+        created: Int,
+        escapedModelId: String
+    ) -> AsyncStream<ByteBuffer> {
+        AsyncStream<ByteBuffer> { cont in
+            let task = Task {
+                for await token in tokenStream {
+                    guard !Task.isCancelled else { break }
+                    let chunk = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\(Self.jsonEscape(token.text))\"},\"finish_reason\":null}]}"
+                    if case .terminated = cont.yield(ByteBuffer(string: "data: \(chunk)\n\n")) {
+                        break
+                    }
+                }
+                if !Task.isCancelled {
+                    cont.yield(ByteBuffer(string: "data: [DONE]\n\n"))
+                }
+                cont.finish()
+            }
+            cont.onTermination = { _ in
+                task.cancel()
+            }
+        }
     }
 
     func stop() {

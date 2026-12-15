@@ -322,7 +322,7 @@ public final class InferenceEngine: ObservableObject {
             state = .error("Device is too hot. Let it cool before loading a model.")
             return
         }
-        generationQueue.cancelAll()
+        generationQueue.cancelAll(invalidateState: true)
         corruptedModelId = nil
 
         // A path the user pointed the app at directly (e.g. via "Add Local
@@ -580,7 +580,7 @@ public final class InferenceEngine: ObservableObject {
     /// Cancels active generation and releases the currently loaded model without
     /// changing MLX's Metal buffer cache limit.
     private func dropLoadedModel() {
-        generationQueue.cancelAll()
+        generationQueue.cancelAll(invalidateState: true)
         container = nil
         currentModelId = nil
         maxContextWindow = 0
@@ -805,16 +805,24 @@ private final class GenerationQueue: @unchecked Sendable {
         taskToCancel?.cancel()
     }
 
-    /// Cancels and invalidates the active run (if any) plus every queued waiter.
-    func cancelAll() {
-        let (activeTask, cancelledWaiters): (
+    /// Cancels the active run (if any) plus every queued waiter.
+    /// When `invalidateState` is `true` (e.g. `unload()`, `load()`, corruption recovery),
+    /// marks the unwinding active run invalidated so its `defer` will not overwrite the
+    /// caller's new engine state. Returns `true` if an active run is currently unwinding.
+    @discardableResult
+    func cancelAll(invalidateState: Bool) -> Bool {
+        let (hadActive, activeTask, cancelledWaiters): (
+            Bool,
             Task<Void, Never>?,
             [(CheckedContinuation<Bool, Never>?, Task<Void, Never>?)]
         ) = lock.withLock {
             var activeTask: Task<Void, Never>? = nil
+            let hasActive = active != nil
             if let current = active {
                 current.cancelled = true
-                current.invalidated = true
+                if invalidateState {
+                    current.invalidated = true
+                }
                 activeTask = current.task
             }
             var drained: [(CheckedContinuation<Bool, Never>?, Task<Void, Never>?)] = []
@@ -828,13 +836,14 @@ private final class GenerationQueue: @unchecked Sendable {
                 drained.append((cont, waiter.task))
             }
             waiters.removeAll()
-            return (activeTask, drained)
+            return (hasActive, activeTask, drained)
         }
         activeTask?.cancel()
         for (cont, task) in cancelledWaiters {
             cont?.resume(returning: false)
             task?.cancel()
         }
+        return hadActive
     }
 
     /// Returns `true` only while `id` is the active, uncancelled, non-invalidated run.
@@ -933,6 +942,7 @@ extension InferenceEngine {
                     return
                 }
                 defer {
+                    _ = SSDStreamingErrorLatch.shared.consume()
                     let (wasInvalidated, hasNext) = self.generationQueue.finishRun(runID)
                     if !wasInvalidated, !hasNext, case .generating = self.state {
                         self.state = (self.container != nil ? self.currentModelId : nil)
@@ -958,6 +968,8 @@ extension InferenceEngine {
                 if self.state != .generating {
                     self.state = .generating
                 }
+
+                var latchedSSDError: Error? = nil
 
                 do {
                     var finalMessages: [[String: String]] = []
@@ -1190,6 +1202,11 @@ extension InferenceEngine {
                     handle.producerTask.cancel()
                     await handle.producerTask.value
 
+                    // Drain the global SSD error latch right after the producer exits — even
+                    // if this run was cancelled or invalidated — so a stale error cannot leak
+                    // into the next queued run.
+                    latchedSSDError = SSDStreamingErrorLatch.shared.consume()
+
                     if !Task.isCancelled, self.generationQueue.isValid(runID), !stoppedByMarker, !heldStopTail.isEmpty {
                         emitText(heldStopTail)
                         heldStopTail = ""
@@ -1234,8 +1251,9 @@ extension InferenceEngine {
                     continuation.yield(GenerationToken(text: "\n\n[Error: \(error.localizedDescription)]"))
                 }
 
+                let latchedError = latchedSSDError ?? SSDStreamingErrorLatch.shared.consume()
                 guard self.generationQueue.isValid(runID) else { return }
-                if let latchedError = SSDStreamingErrorLatch.shared.consume() {
+                if let latchedError {
                     let msg = "Model weights are corrupted or incomplete. Please re-download the model."
                     print("[InferenceEngine] Latched SSD error after generation: \(latchedError.localizedDescription)")
                     self.markModelCorrupted(modelId: self.currentModelId, message: msg)
@@ -1256,8 +1274,8 @@ extension InferenceEngine {
     }
 
     public func stopGeneration() {
-        generationQueue.cancelAll()
-        if case .generating = state, let id = currentModelId, container != nil {
+        let hadActive = generationQueue.cancelAll(invalidateState: false)
+        if !hadActive, case .generating = state, let id = currentModelId, container != nil {
             state = .ready(modelId: id)
         }
     }

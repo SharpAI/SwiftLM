@@ -218,6 +218,20 @@ jobs:
           > **Note:** `mlx.metallib` is bundled in the tar archive. Keep it in the same directory as the `SwiftLM` binary — Metal GPU compute will fail if it is missing.
           RELEASE_EOF
 
+      # The tag must name the commit that was built, not the main head. GITHUB_TOKEN may not
+      # create a release on a commit whose workflow files differ from the default branch, so
+      # in that case keep the old behaviour (empty value = default branch).
+      - name: Choose the commit the release tag points to
+        id: target
+        run: |
+          git fetch --quiet origin main
+          if git diff --quiet HEAD origin/main -- .github/workflows; then
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::.github/workflows differs between the built commit $(git rev-parse --short HEAD) and main; leaving the tag on the main head."
+            echo "sha=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create release
         if: >-
           ${{ (github.event_name == 'workflow_run' && steps.changes.outputs.source == 'true')
@@ -225,6 +239,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
+          target_commitish: ${{ steps.target.outputs.sha }}
           name: "SwiftLM ${{ steps.tag.outputs.name }}"
           body_path: /tmp/release_notes.md
           files: |

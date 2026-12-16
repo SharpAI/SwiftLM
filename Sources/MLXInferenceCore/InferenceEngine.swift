@@ -854,6 +854,17 @@ private final class GenerationQueue: @unchecked Sendable {
         }
     }
 
+    /// Returns `true` while `id` is the active run and has not been invalidated by a model
+    /// lifecycle transition (`unload()`, `load(...)`, `markModelCorrupted()`). Used so a
+    /// genuine SSD corruption error observed during a cancelled run (consumer disconnect or
+    /// `stopGeneration()`) still triggers corruption recovery while the same model is resident.
+    func isNotInvalidated(_ id: UInt64) -> Bool {
+        lock.withLock {
+            guard let current = active, current.id == id else { return false }
+            return !current.invalidated
+        }
+    }
+
     /// Releases the active turn held by `id` and promotes the next live FIFO waiter (if any).
     func finishRun(_ id: UInt64) -> (wasInvalidated: Bool, hasNextActive: Bool) {
         let (wasInvalidated, hasNextActive, nextContinuation): (
@@ -954,6 +965,7 @@ extension InferenceEngine {
                       let container = self.container else {
                     return
                 }
+                let runModelId = self.currentModelId
 
                 // Don't generate when throttled
                 if self.thermalLevel == .critical {
@@ -1235,28 +1247,51 @@ extension InferenceEngine {
                 } catch is CancellationError {
                     // Cancelled by stopGeneration(), unload(), load(), or consumer termination.
                 } catch let ssdError as SSDStreamingError {
-                    guard self.generationQueue.isValid(runID) else { return }
-                    // Corrupted/truncated safetensors — surface a clear, actionable error
                     let msg = "Model weights are corrupted or incomplete. Please re-download the model."
-                    print("[InferenceEngine] SSD Streaming Error: \(ssdError.localizedDescription)")
-                    continuation.yield(GenerationToken(text: "\n\n[Error: \(msg)]"))
-                    self.markModelCorrupted(modelId: self.currentModelId, message: msg)
-                } catch {
-                    guard self.generationQueue.isValid(runID) else { return }
-                    // Check if the generic error is also an SSD streaming issue
-                    if Self.isModelCorruptionError(error) {
-                        let msg = "Model weights are corrupted or incomplete. Please re-download the model."
-                        self.markModelCorrupted(modelId: self.currentModelId, message: msg)
+                    if self.generationQueue.isValid(runID) {
+                        // Corrupted/truncated safetensors — surface a clear, actionable error
+                        print("[InferenceEngine] SSD Streaming Error: \(ssdError.localizedDescription)")
+                        continuation.yield(GenerationToken(text: "\n\n[Error: \(msg)]"))
+                        self.markModelCorrupted(modelId: runModelId, message: msg)
+                    } else if self.generationQueue.isNotInvalidated(runID),
+                              self.container != nil,
+                              self.currentModelId == runModelId {
+                        // Consumer cancel or stopGeneration() coincided with a real SSD corruption
+                        // error while the same model is still loaded — still surface recovery and
+                        // cancel queued runs so they do not execute on corrupted weights.
+                        print("[InferenceEngine] SSD Streaming Error during cancelled run: \(ssdError.localizedDescription)")
+                        self.markModelCorrupted(modelId: runModelId, message: msg)
                     }
-                    continuation.yield(GenerationToken(text: "\n\n[Error: \(error.localizedDescription)]"))
+                } catch {
+                    if self.generationQueue.isValid(runID) {
+                        // Check if the generic error is also an SSD streaming issue
+                        if Self.isModelCorruptionError(error) {
+                            let msg = "Model weights are corrupted or incomplete. Please re-download the model."
+                            self.markModelCorrupted(modelId: runModelId, message: msg)
+                        }
+                        continuation.yield(GenerationToken(text: "\n\n[Error: \(error.localizedDescription)]"))
+                    } else if Self.isModelCorruptionError(error),
+                              self.generationQueue.isNotInvalidated(runID),
+                              self.container != nil,
+                              self.currentModelId == runModelId {
+                        let msg = "Model weights are corrupted or incomplete. Please re-download the model."
+                        self.markModelCorrupted(modelId: runModelId, message: msg)
+                    }
                 }
 
                 let latchedError = latchedSSDError ?? SSDStreamingErrorLatch.shared.consume()
-                guard self.generationQueue.isValid(runID) else { return }
                 if let latchedError {
-                    let msg = "Model weights are corrupted or incomplete. Please re-download the model."
-                    print("[InferenceEngine] Latched SSD error after generation: \(latchedError.localizedDescription)")
-                    self.markModelCorrupted(modelId: self.currentModelId, message: msg)
+                    // Report genuine SSD corruption when this run was NOT invalidated by
+                    // unload()/load() and the same model is still loaded — even if the run was
+                    // cancelled by consumer disconnect or stopGeneration(). Invalidated runs
+                    // still drain the latch above so a stale error cannot poison a new model.
+                    if self.generationQueue.isNotInvalidated(runID),
+                       self.container != nil,
+                       self.currentModelId == runModelId {
+                        let msg = "Model weights are corrupted or incomplete. Please re-download the model."
+                        print("[InferenceEngine] Latched SSD error after generation: \(latchedError.localizedDescription)")
+                        self.markModelCorrupted(modelId: runModelId, message: msg)
+                    }
                 }
                 // State restoration from `.generating` back to `.ready`/`.idle` happens
                 // uniformly in `defer` above once the FIFO queue drains so early returns

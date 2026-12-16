@@ -761,10 +761,16 @@ final class ServerManagerLifecycleTests: XCTestCase {
         XCTAssertFalse(shutdownDone.isSet, "waitForShutdown must wait for retiring run 1 even after stopping waiting run 2")
         XCTAssertFalse(observedOnlineDuringAbortedRestart)
 
-        // Release run 1 cleanly; run 2 must exit without binding and waitForShutdown must complete promptly.
+        // Release run 1 cleanly; run 2 must exit without binding and waitForShutdown must complete
+        // well before the 5 s fallback grace period.
         streamGate.finish()
-        let completed = await waitUntil { shutdownDone.isSet }
-        XCTAssertTrue(completed, "waitForShutdown must complete once retiring run 1 finishes")
+        let completed = await waitUntil(timeoutNanoseconds: 2_000_000_000) { shutdownDone.isSet }
+        XCTAssertTrue(completed, "waitForShutdown must complete promptly once retiring run 1 finishes")
+        guard completed else {
+            shutdownWait.cancel()
+            onlineCancellable.cancel()
+            return
+        }
         await shutdownWait.value
         await sseClientTask.value
 

@@ -2,6 +2,7 @@ import Foundation
 import HTTPTypes
 import Hummingbird
 import NIOCore
+import ServiceLifecycle
 #if canImport(MLXInferenceCore)
 import MLXInferenceCore
 #endif
@@ -107,6 +108,83 @@ private struct SwiftBuddyAPIKeyMiddleware<Context: RequestContext>: RouterMiddle
     }
 }
 
+/// Coordinates graceful shutdown of a single `ServerManager` run so `stop()` and
+/// `restart(engine:)` release Hummingbird's listening socket cleanly before a subsequent
+/// `start(...)` binds again, with a bounded fallback cancellation if a client holds a
+/// connection open.
+private final class ServerRun: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private var finished = false
+    private var serviceGroup: ServiceGroup?
+    private var task: Task<Void, Never>?
+    private var forceCancelWatchdog: Task<Void, Never>?
+
+    var isStopped: Bool {
+        lock.withLock { stopped }
+    }
+
+    func setTask(_ task: Task<Void, Never>) {
+        lock.withLock {
+            self.task = task
+        }
+    }
+
+    /// Registers `group` immediately before `group.run()`. Returns `false` if
+    /// `requestStop()` was already called so the caller skips binding the socket.
+    func attach(_ group: ServiceGroup) -> Bool {
+        lock.withLock {
+            if stopped { return false }
+            serviceGroup = group
+            return true
+        }
+    }
+
+    /// Cancels any pending fallback watchdog once the server task exits.
+    func markFinished() {
+        let watchdog: Task<Void, Never>? = lock.withLock {
+            finished = true
+            serviceGroup = nil
+            let existing = forceCancelWatchdog
+            forceCancelWatchdog = nil
+            return existing
+        }
+        watchdog?.cancel()
+    }
+
+    func requestStop(gracePeriodNanoseconds: UInt64 = 2_000_000_000) {
+        let (group, runningTask, shouldWatch): (ServiceGroup?, Task<Void, Never>?, Bool) = lock.withLock {
+            if stopped { return (nil, nil, false) }
+            stopped = true
+            let existingGroup = serviceGroup
+            serviceGroup = nil
+            return (existingGroup, task, !finished && task != nil)
+        }
+
+        if let group {
+            Task.detached {
+                await group.triggerGracefulShutdown()
+            }
+        }
+
+        if shouldWatch, let runningTask {
+            let watchdog = Task.detached {
+                try? await Task.sleep(nanoseconds: gracePeriodNanoseconds)
+                guard !Task.isCancelled else { return }
+                runningTask.cancel()
+            }
+            let cancelImmediately: Bool = lock.withLock {
+                if finished { return true }
+                forceCancelWatchdog = watchdog
+                return false
+            }
+            if cancelImmediately {
+                watchdog.cancel()
+            }
+        }
+    }
+}
+
 @MainActor
 final class ServerManager: ObservableObject {
     @Published var isOnline = false
@@ -115,158 +193,254 @@ final class ServerManager: ObservableObject {
     @Published private(set) var startupConfiguration: ServerStartupConfiguration
     @Published private(set) var runningConfiguration: ServerStartupConfiguration?
     @Published private(set) var restartRequired = false
-    
-    // In a real implementation this would hold the Hummingbird App and tie into `engine`
-    private var task: Task<Void, Never>?
 
-    init() {
-        let configuration = ServerStartupConfiguration.load()
-        self.startupConfiguration = configuration
-        self.host = configuration.host
-        self.port = configuration.port
+    private let persistConfiguration: (ServerStartupConfiguration) -> Void
+    /// Maximum time `stop()` / `restart(engine:)` waits for graceful shutdown before
+    /// force-cancelling stuck client connections (e.g. an active SSE stream).
+    var shutdownGracePeriodNanoseconds: UInt64 = 2_000_000_000
+    private var activeRun: ServerRun?
+    private var task: Task<Void, Never>?
+    /// Previously stopped server task that must finish releasing its listening socket
+    /// before a subsequent `start(...)` binds (avoids `EADDRINUSE` during same-port restarts).
+    private var retiringTask: Task<Void, Never>?
+    /// Monotonic token incremented on every `start` and `stop` so an unwinding prior run
+    /// cannot clobber a newer run's `isOnline` or `runningConfiguration` state.
+    private var runID: UInt64 = 0
+
+    init(
+        configuration: ServerStartupConfiguration? = nil,
+        persistConfiguration: @escaping (ServerStartupConfiguration) -> Void = { $0.save() }
+    ) {
+        let resolved = (configuration ?? ServerStartupConfiguration.load()).normalized
+        self.persistConfiguration = persistConfiguration
+        self.startupConfiguration = resolved
+        self.host = resolved.host
+        self.port = resolved.port
+    }
+
+    /// Resolves the model ID reported by `/v1/models` and `/v1/chat/completions`.
+    /// Preserves `loadedModelId` while the engine is `.generating` so `/v1/models` polls
+    /// and concurrent FIFO-queued completions still report the loaded model instead of
+    /// falling back to `"none"` / `"local"`, while keeping the fallback during `.idle`,
+    /// `.downloading`, `.loading`, and `.error`.
+    nonisolated static func activeModelId(
+        state: ModelState,
+        loadedModelId: String?,
+        fallback: String
+    ) -> String {
+        switch state {
+        case .ready(let id):
+            return id
+        case .generating:
+            return loadedModelId ?? fallback
+        case .idle, .downloading, .loading, .error:
+            return fallback
+        }
+    }
+
+    nonisolated static func makeRouter(
+        configuration: ServerStartupConfiguration,
+        modelState: @escaping @Sendable () async -> (ModelState, String?),
+        generate: @escaping @Sendable ([ChatMessage], GenerationConfig) -> AsyncStream<GenerationToken>
+    ) -> Router<BasicRequestContext> {
+        let router = Router()
+
+        if !configuration.corsOrigin.isEmpty {
+            router.add(middleware: SwiftBuddyCORSMiddleware(allowedOrigin: configuration.corsOrigin))
+        }
+
+        if !configuration.apiKey.isEmpty {
+            router.add(middleware: SwiftBuddyAPIKeyMiddleware(apiKey: configuration.apiKey))
+        }
+
+        router.get("/health") { _, _ -> Response in
+            let body = """
+            {"status":"ok","message":"SwiftBuddy Local Server","host":\(swiftBuddyJSONString(configuration.host)),"port":\(configuration.port),"parallel":\(configuration.parallelSlots),"cors":\(swiftBuddyJSONString(configuration.corsOrigin.isEmpty ? "disabled" : configuration.corsOrigin)),"auth":"\(configuration.apiKey.isEmpty ? "disabled" : "enabled")"}
+            """
+            let buffer = ByteBuffer(string: body)
+            return Response(status: .ok, headers: swiftBuddyJSONHeaders, body: .init(byteBuffer: buffer))
+        }
+
+        // ── /v1/models ─────────────────────────────────────────
+        router.get("/v1/models") { _, _ -> Response in
+            let (state, loadedModelId) = await modelState()
+            let modelId = Self.activeModelId(
+                state: state,
+                loadedModelId: loadedModelId,
+                fallback: "none"
+            )
+            // Use swiftBuddyJSONString to safely escape the model ID —
+            // model IDs with slashes (e.g. "mlx-community/Qwen3") are safe,
+            // but quotes or control chars would break the JSON structure.
+            let body = "{\"object\":\"list\",\"data\":[{\"id\":\(swiftBuddyJSONString(modelId)),\"object\":\"model\",\"owned_by\":\"swiftbuddy\"}]}"
+            return Response(status: .ok, headers: swiftBuddyJSONHeaders,
+                            body: .init(byteBuffer: ByteBuffer(string: body)))
+        }
+
+        // ── /v1/chat/completions (OpenAI-compatible, streaming + non-streaming) ──
+        router.post("/v1/chat/completions") { request, _ -> Response in
+            // 1. Parse body
+            guard let bodyData = try? await request.body.collect(upTo: 4 * 1024 * 1024),
+                  let json = try? JSONSerialization.jsonObject(with: Data(buffer: bodyData)) as? [String: Any]
+            else {
+                let err = #"{"error":{"message":"Invalid JSON body","type":"invalid_request_error"}}"#
+                return Response(status: .badRequest, headers: swiftBuddyJSONHeaders,
+                                body: .init(byteBuffer: ByteBuffer(string: err)))
+            }
+
+            let streamRequested = json["stream"] as? Bool ?? false
+
+            // 2. Map messages
+            var chatMessages: [ChatMessage] = []
+            if let msgs = json["messages"] as? [[String: Any]] {
+                for m in msgs {
+                    let role    = m["role"]    as? String ?? "user"
+                    let content = m["content"] as? String ?? ""
+                    switch role {
+                    case "system", "developer": chatMessages.append(.system(content))
+                    case "assistant":           chatMessages.append(.assistant(content))
+                    case "tool":                chatMessages.append(.tool(content))
+                    case "user":                chatMessages.append(.user(content))
+                    default:                    chatMessages.append(.user(content))
+                    }
+                }
+            }
+
+            // 3. Build request config from persisted user defaults + per-request overrides
+            var reqConfig = GenerationConfig.load()
+            if let t  = json["temperature"]       as? Double { reqConfig.temperature        = Float(t) }
+            if let p  = json["top_p"]             as? Double { reqConfig.topP               = Float(p) }
+            if let mt = json["max_tokens"]        as? Int    { reqConfig.maxTokens           = mt }
+            if let rp = json["frequency_penalty"] as? Double { reqConfig.repetitionPenalty  = Float(rp) }
+
+            let (state, loadedModelId) = await modelState()
+            let modelId = Self.activeModelId(
+                state: state,
+                loadedModelId: loadedModelId,
+                fallback: "local"
+            )
+            let reqId   = "chatcmpl-\(UUID().uuidString.prefix(8))"
+            let created = Int(Date().timeIntervalSince1970)
+            // Escape model ID once — used in both streaming and non-streaming paths.
+            // Slashes in HF model IDs (e.g. "mlx-community/Qwen3") are safe inside
+            // JSON strings, but quotes/control chars in custom model names would break.
+            let escapedModelId = swiftBuddyJSONString(modelId)
+
+            if streamRequested {
+                // ── SSE streaming ───────────────────────────────────
+                var sseHeaders = HTTPFields()
+                sseHeaders.append(HTTPField(name: .contentType, value: "text/event-stream; charset=utf-8"))
+                sseHeaders.append(HTTPField(name: HTTPField.Name("Cache-Control")!, value: "no-cache"))
+                sseHeaders.append(HTTPField(name: HTTPField.Name("X-Accel-Buffering")!, value: "no"))
+
+                let sseStream = Self.makeSSEStream(
+                    tokenStream: generate(chatMessages, reqConfig),
+                    reqId: reqId,
+                    created: created,
+                    escapedModelId: escapedModelId
+                )
+                return Response(status: .ok, headers: sseHeaders,
+                                body: .init(asyncSequence: sseStream))
+
+            } else {
+                // ── Non-streaming: collect full response ────────────
+                var fullText = ""
+                for await token in generate(chatMessages, reqConfig) {
+                    fullText += token.text
+                }
+                let body = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\(Self.jsonEscape(fullText))\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}"
+                return Response(status: .ok, headers: swiftBuddyJSONHeaders,
+                                body: .init(byteBuffer: ByteBuffer(string: body)))
+            }
+        }
+
+        return router
     }
 
     func start(engine: InferenceEngine) {
-        guard !isOnline else { return }
+        start(
+            modelState: {
+                await MainActor.run { (engine.state, engine.loadedModelId) }
+            },
+            generate: { messages, config in
+                engine.generate(messages: messages, config: config)
+            }
+        )
+    }
+
+    func start(
+        modelState: @escaping @Sendable () async -> (ModelState, String?),
+        generate: @escaping @Sendable ([ChatMessage], GenerationConfig) -> AsyncStream<GenerationToken>
+    ) {
+        guard task == nil else { return }
         let configuration = startupConfiguration.normalized
+        runID &+= 1
+        let currentRunID = runID
+        let previousTask = retiringTask
+        retiringTask = nil
+        let run = ServerRun()
+        activeRun = run
 
-        task = Task.detached { [weak self] in
-            guard let self = self else { return }
+        let newTask = Task.detached { [weak self] in
+            defer { run.markFinished() }
+
+            // Wait for any stopping prior server to release its listening socket before binding.
+            await previousTask?.value
+            guard !run.isStopped, !Task.isCancelled else { return }
+
+            let router = Self.makeRouter(
+                configuration: configuration,
+                modelState: modelState,
+                generate: generate
+            )
+
+            let app = Application(
+                router: router,
+                configuration: .init(address: .hostname(configuration.host, port: configuration.port)),
+                onServerRunning: { [weak self] _ in
+                    await self?.markOnline(runID: currentRunID, configuration: configuration)
+                }
+            )
+
+            let serviceGroup = ServiceGroup(
+                services: [app],
+                gracefulShutdownSignals: [],
+                logger: app.logger
+            )
+            guard run.attach(serviceGroup) else { return }
+
             do {
-                let router = Router()
-
-                if !configuration.corsOrigin.isEmpty {
-                    router.add(middleware: SwiftBuddyCORSMiddleware(allowedOrigin: configuration.corsOrigin))
-                }
-
-                if !configuration.apiKey.isEmpty {
-                    router.add(middleware: SwiftBuddyAPIKeyMiddleware(apiKey: configuration.apiKey))
-                }
-
-                router.get("/health") { _, _ -> Response in
-                    let body = """
-                    {"status":"ok","message":"SwiftBuddy Local Server","host":\(swiftBuddyJSONString(configuration.host)),"port":\(configuration.port),"parallel":\(configuration.parallelSlots),"cors":\(swiftBuddyJSONString(configuration.corsOrigin.isEmpty ? "disabled" : configuration.corsOrigin)),"auth":"\(configuration.apiKey.isEmpty ? "disabled" : "enabled")"}
-                    """
-                    let buffer = ByteBuffer(string: body)
-                    return Response(status: .ok, headers: swiftBuddyJSONHeaders, body: .init(byteBuffer: buffer))
-                }
-
-                // ── /v1/models ─────────────────────────────────────────
-                router.get("/v1/models") { _, _ -> Response in
-                    let modelId: String
-                    switch await engine.state {
-                    case .ready(let id): modelId = id
-                    default: modelId = "none"
-                    }
-                    // Use swiftBuddyJSONString to safely escape the model ID —
-                    // model IDs with slashes (e.g. "mlx-community/Qwen3") are safe,
-                    // but quotes or control chars would break the JSON structure.
-                    let body = "{\"object\":\"list\",\"data\":[{\"id\":\(swiftBuddyJSONString(modelId)),\"object\":\"model\",\"owned_by\":\"swiftbuddy\"}]}"
-                    return Response(status: .ok, headers: swiftBuddyJSONHeaders,
-                                    body: .init(byteBuffer: ByteBuffer(string: body)))
-                }
-
-                // ── /v1/chat/completions (OpenAI-compatible, streaming + non-streaming) ──
-                router.post("/v1/chat/completions") { request, _ -> Response in
-                    // 1. Parse body
-                    guard let bodyData = try? await request.body.collect(upTo: 4 * 1024 * 1024),
-                          let json = try? JSONSerialization.jsonObject(with: Data(buffer: bodyData)) as? [String: Any]
-                    else {
-                        let err = #"{"error":{"message":"Invalid JSON body","type":"invalid_request_error"}}"#
-                        return Response(status: .badRequest, headers: swiftBuddyJSONHeaders,
-                                        body: .init(byteBuffer: ByteBuffer(string: err)))
-                    }
-
-                    let streamRequested = json["stream"] as? Bool ?? false
-
-                    // 2. Map messages
-                    var chatMessages: [ChatMessage] = []
-                    if let msgs = json["messages"] as? [[String: Any]] {
-                        for m in msgs {
-                            let role    = m["role"]    as? String ?? "user"
-                            let content = m["content"] as? String ?? ""
-                            switch role {
-                            case "system", "developer": chatMessages.append(.system(content))
-                            case "assistant":           chatMessages.append(.assistant(content))
-                            case "tool":                chatMessages.append(.tool(content))
-                            case "user":                chatMessages.append(.user(content))
-                            default:                    chatMessages.append(.user(content))
-                            }
-                        }
-                    }
-
-                    // 3. Build request config from persisted user defaults + per-request overrides
-                    var reqConfig = GenerationConfig.load()
-                    if let t  = json["temperature"]       as? Double { reqConfig.temperature        = Float(t) }
-                    if let p  = json["top_p"]             as? Double { reqConfig.topP               = Float(p) }
-                    if let mt = json["max_tokens"]        as? Int    { reqConfig.maxTokens           = mt }
-                    if let rp = json["frequency_penalty"] as? Double { reqConfig.repetitionPenalty  = Float(rp) }
-
-                    let modelId: String
-                    switch await engine.state {
-                    case .ready(let id): modelId = id
-                    default: modelId = "local"
-                    }
-                    let reqId   = "chatcmpl-\(UUID().uuidString.prefix(8))"
-                    let created = Int(Date().timeIntervalSince1970)
-                    // Escape model ID once — used in both streaming and non-streaming paths.
-                    // Slashes in HF model IDs (e.g. "mlx-community/Qwen3") are safe inside
-                    // JSON strings, but quotes/control chars in custom model names would break.
-                    let escapedModelId = swiftBuddyJSONString(modelId)
-
-                    if streamRequested {
-                        // ── SSE streaming ───────────────────────────────────
-                        var sseHeaders = HTTPFields()
-                        sseHeaders.append(HTTPField(name: .contentType, value: "text/event-stream; charset=utf-8"))
-                        sseHeaders.append(HTTPField(name: HTTPField.Name("Cache-Control")!, value: "no-cache"))
-                        sseHeaders.append(HTTPField(name: HTTPField.Name("X-Accel-Buffering")!, value: "no"))
-
-                        let sseStream = Self.makeSSEStream(
-                            tokenStream: engine.generate(messages: chatMessages, config: reqConfig),
-                            reqId: reqId,
-                            created: created,
-                            escapedModelId: escapedModelId
-                        )
-                        return Response(status: .ok, headers: sseHeaders,
-                                        body: .init(asyncSequence: sseStream))
-
-                    } else {
-                        // ── Non-streaming: collect full response ────────────
-                        var fullText = ""
-                        for await token in engine.generate(messages: chatMessages, config: reqConfig) {
-                            fullText += token.text
-                        }
-                        let body = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\(Self.jsonEscape(fullText))\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}"
-                        return Response(status: .ok, headers: swiftBuddyJSONHeaders,
-                                        body: .init(byteBuffer: ByteBuffer(string: body)))
-                    }
-                }
-                
-                let app = Application(
-                    router: router,
-                    configuration: .init(address: .hostname(configuration.host, port: configuration.port))
-                )
-
-                await MainActor.run {
-                    self.isOnline = true
-                    self.host = configuration.host
-                    self.port = configuration.port
-                    self.runningConfiguration = configuration
-                    self.restartRequired = false
-                }
-                ConsoleLog.shared.info("Server online at http://\(configuration.host):\(configuration.port)")
-
-                try await app.runService()
+                try await serviceGroup.run()
             } catch {
-                print("Server failed: \(error)")
-                ConsoleLog.shared.error("Server failed: \(error.localizedDescription)")
-                await MainActor.run {
-                    self.isOnline = false
-                    self.runningConfiguration = nil
-                    self.restartRequired = false
+                if !run.isStopped && !(error is CancellationError) && !Task.isCancelled {
+                    print("Server failed: \(error)")
+                    ConsoleLog.shared.error("Server failed: \(error.localizedDescription)")
                 }
             }
+
+            await self?.markOfflineIfCurrent(runID: currentRunID)
         }
+        run.setTask(newTask)
+        task = newTask
+    }
+
+    private func markOnline(runID: UInt64, configuration: ServerStartupConfiguration) {
+        guard self.runID == runID else { return }
+        self.isOnline = true
+        self.host = configuration.host
+        self.port = configuration.port
+        self.runningConfiguration = configuration
+        self.restartRequired = self.startupConfiguration != configuration
+        ConsoleLog.shared.info("Server online at http://\(configuration.host):\(configuration.port)")
+    }
+
+    private func markOfflineIfCurrent(runID: UInt64) {
+        guard self.runID == runID else { return }
+        self.activeRun = nil
+        self.task = nil
+        self.isOnline = false
+        self.runningConfiguration = nil
+        self.restartRequired = false
     }
 
     @discardableResult
@@ -276,7 +450,7 @@ final class ServerManager: ObservableObject {
         startupConfiguration = normalized
         host = normalized.host
         port = normalized.port
-        normalized.save()
+        persistConfiguration(normalized)
         restartRequired = isOnline && runningConfiguration != nil && runningConfiguration != normalized
         if changed {
             ConsoleLog.shared.info("Server startup configuration saved")
@@ -329,10 +503,30 @@ final class ServerManager: ObservableObject {
     }
 
     func stop() {
-        task?.cancel()
-        task = nil
+        runID &+= 1
+        activeRun?.requestStop(gracePeriodNanoseconds: shutdownGracePeriodNanoseconds)
+        activeRun = nil
+        if let running = task {
+            if let priorRetiring = retiringTask {
+                retiringTask = Task.detached {
+                    await priorRetiring.value
+                    await running.value
+                }
+            } else {
+                retiringTask = running
+            }
+            task = nil
+        }
         isOnline = false
         runningConfiguration = nil
         restartRequired = false
+    }
+
+    /// Waits for any running or stopping server task to finish releasing its listening socket.
+    func waitForShutdown() async {
+        let pendingRetiring = retiringTask
+        let pendingTask = task
+        await pendingRetiring?.value
+        await pendingTask?.value
     }
 }

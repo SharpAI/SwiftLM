@@ -507,14 +507,11 @@ final class ServerManager: ObservableObject {
         activeRun?.requestStop(gracePeriodNanoseconds: shutdownGracePeriodNanoseconds)
         activeRun = nil
         if let running = task {
-            if let priorRetiring = retiringTask {
-                retiringTask = Task.detached {
-                    await priorRetiring.value
-                    await running.value
-                }
-            } else {
-                retiringTask = running
-            }
+            // `start(...)` transfers any prior `retiringTask` into the new task and clears
+            // `retiringTask` before setting `task` on @MainActor, so `running` already awaits
+            // any earlier shutdown and `retiringTask` is guaranteed nil here.
+            assert(retiringTask == nil, "task and retiringTask must never be simultaneously non-nil")
+            retiringTask = running
             task = nil
         }
         isOnline = false

@@ -7,7 +7,8 @@ import Foundation
 
 /// Verifies `ServerManager`'s active model ID resolution during `.generating` and its
 /// start/stop/restart lifecycle (same-port restarts, rapid restarts, rapid double start,
-/// bind failure handling, and immediate stop before bind).
+/// bind failure handling, immediate stop / start→stop→start before first bind, and
+/// stopping while a restart is still waiting on a retiring run).
 final class ServerManagerLifecycleTests: XCTestCase {
 
     // MARK: - Helpers
@@ -277,6 +278,33 @@ final class ServerManagerLifecycleTests: XCTestCase {
         private var value = false
         func set() { lock.withLock { value = true } }
         var isSet: Bool { lock.withLock { value } }
+    }
+
+    private final class StreamGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: AsyncStream<GenerationToken>.Continuation?
+        private var finished = false
+
+        func attach(_ cont: AsyncStream<GenerationToken>.Continuation) {
+            let shouldFinishImmediately: Bool = lock.withLock {
+                if finished { return true }
+                continuation = cont
+                return false
+            }
+            if shouldFinishImmediately {
+                cont.finish()
+            }
+        }
+
+        func finish() {
+            let cont: AsyncStream<GenerationToken>.Continuation? = lock.withLock {
+                finished = true
+                let existing = continuation
+                continuation = nil
+                return existing
+            }
+            cont?.finish()
+        }
     }
 
     // MARK: - 1. Active model ID during `.generating`
@@ -579,6 +607,189 @@ final class ServerManagerLifecycleTests: XCTestCase {
         XCTAssertFalse(observedOnline, "stopping immediately after start must not allow a stale onServerRunning to mark isOnline true")
         XCTAssertFalse(server.isOnline)
         XCTAssertNil(server.runningConfiguration)
+        XCTAssertTrue(isPortFree(port))
+    }
+
+    @MainActor
+    func testStartStopStartBeforeFirstBindSettlesOnSecondConfiguration() async throws {
+        let port = try pickEphemeralPort()
+        let first = ServerStartupConfiguration(autoStart: false, host: "127.0.0.1", port: port, apiKey: "first-key")
+        let server = ServerManager(configuration: first, persistConfiguration: { _ in })
+        let engine = InferenceEngine()
+
+        var observedFirstConfig = false
+        let cancellable = server.$runningConfiguration.sink { config in
+            if config == first { observedFirstConfig = true }
+        }
+        defer { cancellable.cancel() }
+
+        // Synchronously start, stop, update config, and start again before the first run binds.
+        server.start(engine: engine)
+        server.stop()
+
+        var second = first
+        second.apiKey = "second-key"
+        XCTAssertTrue(server.saveStartupConfiguration(second))
+        server.start(engine: engine)
+
+        let settled = await waitUntil {
+            server.isOnline && server.runningConfiguration == second
+        }
+        XCTAssertTrue(settled, "start -> stop -> start before first bind must settle online on the second configuration")
+        XCTAssertFalse(server.restartRequired)
+
+        // Allow any unwinding first task time to run; it must not surface or clobber the second run.
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(observedFirstConfig, "aborted first start must never become runningConfiguration")
+        XCTAssertTrue(server.isOnline, "unwinding first start must not clobber second start's isOnline")
+        XCTAssertEqual(server.runningConfiguration, second)
+
+        let rejectedOldKey = try await rawHTTP(port: port, path: "/v1/models", headers: [("Authorization", "Bearer first-key")])
+        XCTAssertEqual(rejectedOldKey.statusCode, 401)
+        let acceptedNewKey = try await rawHTTP(port: port, path: "/v1/models", headers: [("Authorization", "Bearer second-key")])
+        XCTAssertEqual(acceptedNewKey.statusCode, 200)
+
+        server.stop()
+        await waitForShutdownWithTimeout(server)
+        XCTAssertFalse(server.isOnline)
+        XCTAssertNil(server.runningConfiguration)
+        XCTAssertTrue(isPortFree(port))
+    }
+
+    @MainActor
+    func testStopWhileRestartIsWaitingOnRetiringRunPreventsBindAndWaitsForRetiringShutdown() async throws {
+        let port = try pickEphemeralPort()
+        let initial = ServerStartupConfiguration(autoStart: false, host: "127.0.0.1", port: port, apiKey: "")
+        let server = ServerManager(configuration: initial, persistConfiguration: { _ in })
+        // Long grace window ensures the retiring run stays open deterministically until `streamGate.finish()`
+        // instead of racing a short fallback timer on slow CI runners.
+        server.shutdownGracePeriodNanoseconds = 5_000_000_000
+
+        let streamStarted = LockedFlag()
+        let streamTerminated = LockedFlag()
+        let streamGate = StreamGate()
+        let stateBox = ModelStateBox(state: .generating, loadedModelId: "mock/model")
+
+        let startWithControlledStream = {
+            server.start(
+                modelState: { stateBox.snapshot() },
+                generate: { _, _ in
+                    AsyncStream<GenerationToken> { cont in
+                        streamStarted.set()
+                        cont.onTermination = { _ in
+                            streamTerminated.set()
+                        }
+                        streamGate.attach(cont)
+                        cont.yield(GenerationToken(text: "part1"))
+                    }
+                }
+            )
+        }
+
+        startWithControlledStream()
+        let firstOnline = await waitUntil { server.isOnline }
+        XCTAssertTrue(firstOnline)
+
+        // Open a real streaming SSE request so graceful shutdown of run 1 waits on `streamGate.finish()`.
+        let sseClientTask = Task.detached { [port] in
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+
+            var tv = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(port).bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard rc == 0 else { return }
+
+            let payload = #"{"messages":[{"role":"user","content":"hold"}],"stream":true}"#
+            let req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nContent-Length: \(payload.utf8.count)\r\nConnection: close\r\n\r\n\(payload)"
+            let wire = Array(req.utf8)
+            _ = wire.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+
+            var buf = [UInt8](repeating: 0, count: 1024)
+            while Darwin.recv(fd, &buf, buf.count, 0) > 0 {}
+        }
+        defer {
+            streamGate.finish()
+            sseClientTask.cancel()
+        }
+
+        let started = await waitUntil { streamStarted.isSet }
+        XCTAssertTrue(started, "SSE handler should have entered generate()")
+
+        var updated = initial
+        updated.apiKey = "after-aborted-restart"
+        XCTAssertTrue(server.saveStartupConfiguration(updated))
+
+        // Begin restart: stop() puts run 1 into retiring shutdown while the open SSE stream holds it;
+        // start() queues run 2 behind run 1's shutdown.
+        server.stop()
+        XCTAssertFalse(server.isOnline)
+
+        var observedOnlineDuringAbortedRestart = false
+        let onlineCancellable = server.$isOnline.dropFirst().sink { isOnline in
+            if isOnline { observedOnlineDuringAbortedRestart = true }
+        }
+
+        startWithControlledStream()
+        // Let run 2's detached task enter `await previousTask?.value` while run 1 is still retiring.
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(streamTerminated.isSet, "retiring run 1 should still be waiting on the open SSE stream")
+        XCTAssertFalse(server.isOnline)
+
+        // Stop while run 2 is still waiting on retiring run 1.
+        server.stop()
+
+        let shutdownDone = LockedFlag()
+        let shutdownWait = Task { @MainActor in
+            await server.waitForShutdown()
+            shutdownDone.set()
+        }
+
+        // waitForShutdown() must remain blocked through run 2 -> run 1 until run 1 finishes.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(shutdownDone.isSet, "waitForShutdown must wait for retiring run 1 even after stopping waiting run 2")
+        XCTAssertFalse(observedOnlineDuringAbortedRestart)
+
+        // Release run 1 cleanly; run 2 must exit without binding and waitForShutdown must complete promptly.
+        streamGate.finish()
+        let completed = await waitUntil { shutdownDone.isSet }
+        XCTAssertTrue(completed, "waitForShutdown must complete once retiring run 1 finishes")
+        await shutdownWait.value
+        await sseClientTask.value
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(streamTerminated.isSet)
+        XCTAssertFalse(observedOnlineDuringAbortedRestart, "stopping a restart waiting on a retiring run must not allow the restarted run to come online")
+        XCTAssertFalse(server.isOnline)
+        XCTAssertNil(server.runningConfiguration)
+        XCTAssertFalse(server.restartRequired)
+        XCTAssertTrue(isPortFree(port), "port must be free after aborting a restart waiting on a retiring run")
+
+        onlineCancellable.cancel()
+
+        // Verify ServerManager remains healthy and can cleanly start afterward on the same port.
+        startWithControlledStream()
+        let recovered = await waitUntil {
+            server.isOnline && server.runningConfiguration == updated
+        }
+        XCTAssertTrue(recovered, "ServerManager should recover cleanly on a subsequent start")
+        let authed = try await rawHTTP(port: port, path: "/v1/models", headers: [("Authorization", "Bearer after-aborted-restart")])
+        XCTAssertEqual(authed.statusCode, 200)
+
+        server.stop()
+        await waitForShutdownWithTimeout(server)
+        XCTAssertFalse(server.isOnline)
         XCTAssertTrue(isPortFree(port))
     }
 

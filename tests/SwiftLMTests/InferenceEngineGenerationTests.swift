@@ -74,10 +74,46 @@ final class InferenceEngineGenerationTests: XCTestCase {
         var description: String { "Timed out waiting for \(label)" }
     }
 
-    /// Awaits `task.value` with a bounded timeout (using `Task.sleep(nanoseconds:)` to
+    /// Thread-safe one-shot continuation race so `awaitWithTimeout` exits immediately on
+    /// timeout without waiting for a hung child `Task<T, Never>.value`.
+    private final class OnceContinuation<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Result<T, TestTimeoutError>, Never>?
+        private var pendingResult: Result<T, TestTimeoutError>?
+
+        func setContinuation(_ cont: CheckedContinuation<Result<T, TestTimeoutError>, Never>) {
+            let immediate: Result<T, TestTimeoutError>? = lock.withLock {
+                if let pending = pendingResult {
+                    pendingResult = nil
+                    return pending
+                }
+                continuation = cont
+                return nil
+            }
+            if let immediate {
+                cont.resume(returning: immediate)
+            }
+        }
+
+        func resolve(_ result: Result<T, TestTimeoutError>) {
+            let cont: CheckedContinuation<Result<T, TestTimeoutError>, Never>? = lock.withLock {
+                if let existing = continuation {
+                    continuation = nil
+                    return existing
+                }
+                if pendingResult == nil {
+                    pendingResult = result
+                }
+                return nil
+            }
+            cont?.resume(returning: result)
+        }
+    }
+
+    /// Awaits `task.value` with a hard bounded timeout (using `Task.sleep(nanoseconds:)` to
     /// avoid the Swift 6.2.4 Release `Task.sleep(for:)` abort). On timeout, cancels `task`,
-    /// invokes optional cleanup, records `XCTFail`, and throws so a stalled stream fails
-    /// fast instead of hanging CI.
+    /// invokes optional cleanup, records `XCTFail`, and throws immediately without blocking
+    /// on a stalled `Task<T, Never>`.
     private func awaitWithTimeout<T: Sendable>(
         _ task: Task<T, Never>,
         nanoseconds: UInt64 = 5_000_000_000,
@@ -86,26 +122,30 @@ final class InferenceEngineGenerationTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                await task.value
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: nanoseconds)
-                task.cancel()
-                onTimeout?()
-                throw TestTimeoutError(label: label)
-            }
-            defer { group.cancelAll() }
-            do {
-                guard let result = try await group.next() else {
-                    throw TestTimeoutError(label: label)
-                }
-                return result
-            } catch is TestTimeoutError {
-                XCTFail("Timed out waiting for \(label)", file: file, line: line)
-                throw TestTimeoutError(label: label)
-            }
+        let once = OnceContinuation<T>()
+        let timer = Task.detached {
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            task.cancel()
+            onTimeout?()
+            once.resolve(.failure(TestTimeoutError(label: label)))
+        }
+        let waiter = Task.detached {
+            let value = await task.value
+            timer.cancel()
+            once.resolve(.success(value))
+        }
+        let outcome = await withCheckedContinuation { cont in
+            once.setContinuation(cont)
+        }
+        timer.cancel()
+        waiter.cancel()
+        switch outcome {
+        case .success(let value):
+            return value
+        case .failure(let error):
+            XCTFail("Timed out waiting for \(label)", file: file, line: line)
+            throw error
         }
     }
 
@@ -757,7 +797,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
     }
 
     @MainActor
-    func testCancelDuringCacheCreationRestoresReadyState() async {
+    func testCancelDuringCacheCreationRestoresReadyState() async throws {
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let model = MockLanguageModel(
@@ -777,17 +817,24 @@ final class InferenceEngineGenerationTests: XCTestCase {
             ) {}
         }
 
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        let didEnter = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             DispatchQueue.global().async {
-                _ = entered.wait(timeout: .now() + 2.0)
-                cont.resume()
+                cont.resume(returning: entered.wait(timeout: .now() + 2.0) == .success)
             }
+        }
+        guard didEnter else {
+            release.signal()
+            consumer.cancel()
+            engine.stopGeneration()
+            return XCTFail("Timed out waiting for newCache() entry")
         }
         XCTAssertEqual(engine.state, .generating)
 
         consumer.cancel()
-        await consumer.value
         release.signal()
+        try await awaitWithTimeout(
+            consumer, label: "cache-creation-cancel consumer", onTimeout: { release.signal() }
+        )
 
         for _ in 0 ..< 20 where engine.state == .generating {
             try? await Task.sleep(nanoseconds: 10_000_000)
@@ -1283,70 +1330,296 @@ final class InferenceEngineGenerationTests: XCTestCase {
     }
 
     @MainActor
-    func testCancelledRunDrainsStaleSSDStreamingErrorLatchBeforeNextQueuedRun() async throws {
+    func testGenuineSSDErrorDuringCancelledRunStillMarksModelCorruptedAndCancelsQueuedRuns() async throws {
         // Ensure clean latch before and after this test.
         _ = MLXInferenceCore.SSDStreamingErrorLatch.shared.consume()
         defer { _ = MLXInferenceCore.SSDStreamingErrorLatch.shared.consume() }
 
-        let model = MockLanguageModel(
-            vocabSize: 16,
-            mode: .perRun([[1], [2]]),
-            stepDelaySeconds: 0.015,
-            onForward: { stepIndex in
-                if stepIndex == 0 {
-                    MLXInferenceCore.SSDStreamingErrorLatch.shared.set(
-                        MLXInferenceCore.SSDStreamingError(
-                            underlyingError: NSError(
-                                domain: "InferenceEngineGenerationTests",
-                                code: 5,
-                                userInfo: [NSLocalizedDescriptionKey: "simulated truncated pread"]
+        // Part A: consumer early break / disconnect coincides with a real SSD streaming error
+        // while the same corrupted model is still loaded and Run 2 is queued behind it.
+        do {
+            let model = MockLanguageModel(
+                vocabSize: 16,
+                mode: .perRun([[1], [2]]),
+                stepDelaySeconds: 0.015,
+                onForward: { stepIndex in
+                    if stepIndex == 0 {
+                        MLXInferenceCore.SSDStreamingErrorLatch.shared.set(
+                            MLXInferenceCore.SSDStreamingError(
+                                underlyingError: NSError(
+                                    domain: "InferenceEngineGenerationTests",
+                                    code: 5,
+                                    userInfo: [NSLocalizedDescriptionKey: "simulated truncated pread"]
+                                )
                             )
                         )
-                    )
+                    }
                 }
+            )
+            let engine = makeEngine(model: model, table: [1: "a", 2: "b"])
+
+            var stream1: AsyncStream<GenerationToken>? = engine.generate(
+                messages: [.user("first-corrupted-and-cancelled")],
+                config: GenerationConfig(maxTokens: 50, temperature: 0.0)
+            )
+            var stream2: AsyncStream<GenerationToken>? = engine.generate(
+                messages: [.user("second-queued-same-model")],
+                config: GenerationConfig(maxTokens: 4, temperature: 0.0)
+            )
+
+            let consumer1 = Task { [stream = stream1!] in
+                var count = 0
+                for await _ in stream {
+                    count += 1
+                    if count == 1 { break }
+                }
+                return count
             }
-        )
-        let engine = makeEngine(model: model, table: [1: "a", 2: "b"])
+            stream1 = nil
 
-        var stream1: AsyncStream<GenerationToken>? = engine.generate(
-            messages: [.user("first-cancelled-with-latch")],
-            config: GenerationConfig(maxTokens: 50, temperature: 0.0)
-        )
-        var stream2: AsyncStream<GenerationToken>? = engine.generate(
-            messages: [.user("second-healthy")],
-            config: GenerationConfig(maxTokens: 4, temperature: 0.0)
-        )
-
-        let consumer1 = Task { [stream = stream1!] in
-            var count = 0
-            for await _ in stream {
-                count += 1
-                if count == 1 { break }
+            let consumer2 = Task { [stream = stream2!] in
+                var out = ""
+                for await tok in stream { out += tok.text }
+                return out
             }
-            return count
+            stream2 = nil
+
+            _ = try await awaitWithTimeout(consumer1, label: "corrupted-cancel consumer1")
+            let out2 = try await awaitWithTimeout(consumer2, label: "corrupted-cancel consumer2")
+
+            XCTAssertEqual(
+                out2, "",
+                "queued Run 2 must be cancelled instead of running on genuinely corrupted weights"
+            )
+            XCTAssertEqual(model.newCacheCount, 1, "queued Run 2 must not start on corrupted weights")
+            XCTAssertEqual(
+                engine.corruptedModelId, "mock/model",
+                "a genuine SSD error coinciding with consumer cancel must still flag corruptedModelId"
+            )
+            guard case .error(let errMsg) = engine.state else {
+                return XCTFail("expected .error after genuine SSD error on cancel, got \(engine.state)")
+            }
+            XCTAssertTrue(errMsg.lowercased().contains("corrupted"), "unexpected error message: \(errMsg)")
+            XCTAssertNil(engine.loadedModelId, "corrupted model must be unloaded")
+            XCTAssertNil(MLXInferenceCore.SSDStreamingErrorLatch.shared.consume(), "latch must be drained cleanly")
         }
-        stream1 = nil
 
-        let consumer2 = Task { [stream = stream2!] in
-            var out = ""
-            for await tok in stream { out += tok.text }
-            return out
+        // Part B: stopGeneration() coincides with a real SSD error, even followed immediately by Stop -> Send.
+        do {
+            let gate = AsyncGate()
+            let model = MockLanguageModel(
+                vocabSize: 16,
+                mode: .perRun([[1], [2]]),
+                stepDelaySeconds: 0.015,
+                onForward: { stepIndex in
+                    if stepIndex == 0 {
+                        MLXInferenceCore.SSDStreamingErrorLatch.shared.set(
+                            MLXInferenceCore.SSDStreamingError(
+                                underlyingError: NSError(
+                                    domain: "InferenceEngineGenerationTests",
+                                    code: 5,
+                                    userInfo: [NSLocalizedDescriptionKey: "simulated truncated pread on stop"]
+                                )
+                            )
+                        )
+                    }
+                }
+            )
+            let engine = makeEngine(model: model, table: [1: "a", 2: "b"])
+
+            let stream1 = engine.generate(
+                messages: [.user("corrupted-then-stop")],
+                config: GenerationConfig(maxTokens: 50, temperature: 0.0)
+            )
+            let consumer1 = Task {
+                var count = 0
+                for await _ in stream1 {
+                    count += 1
+                    if count == 1 {
+                        await gate.signalEnteredAndWaitForRelease()
+                    }
+                }
+                return count
+            }
+
+            guard await gate.waitUntilEntered() else {
+                gate.release()
+                consumer1.cancel()
+                engine.stopGeneration()
+                return
+            }
+
+            engine.stopGeneration()
+            let stream2 = engine.generate(
+                messages: [.user("stop-then-send")],
+                config: GenerationConfig(maxTokens: 4, temperature: 0.0)
+            )
+            gate.release()
+
+            let consumer2 = Task {
+                var out = ""
+                for await tok in stream2 { out += tok.text }
+                return out
+            }
+
+            _ = try await awaitWithTimeout(consumer1, label: "corrupted-stop consumer1", onTimeout: { gate.release() })
+            let out2 = try await awaitWithTimeout(consumer2, label: "corrupted-stop consumer2")
+
+            XCTAssertEqual(out2, "", "Stop -> Send must not run on a model whose unwinding run hit an SSD error")
+            XCTAssertEqual(model.newCacheCount, 1)
+            XCTAssertEqual(engine.corruptedModelId, "mock/model")
+            guard case .error = engine.state else {
+                return XCTFail("expected .error after genuine SSD error on stopGeneration(), got \(engine.state)")
+            }
+            XCTAssertNil(MLXInferenceCore.SSDStreamingErrorLatch.shared.consume())
         }
-        stream2 = nil
+    }
 
-        _ = try await awaitWithTimeout(consumer1, label: "latched-cancel consumer1")
-        let out2 = try await awaitWithTimeout(consumer2, label: "healthy consumer2")
+    @MainActor
+    func testUnloadedOrReplacedModelDrainsStaleSSDErrorLatchWithoutPoisoningNewModel() async throws {
+        _ = MLXInferenceCore.SSDStreamingErrorLatch.shared.consume()
+        defer { _ = MLXInferenceCore.SSDStreamingErrorLatch.shared.consume() }
 
-        XCTAssertEqual(out2, "bbbb", "healthy queued Run 2 must complete after cancelled Run 1")
-        XCTAssertNil(
-            engine.corruptedModelId,
-            "stale SSDStreamingErrorLatch from cancelled Run 1 must not poison healthy Run 2"
-        )
-        XCTAssertEqual(
-            engine.state, .ready(modelId: "mock/model"),
-            "engine must remain .ready rather than calling markModelCorrupted on healthy Run 2"
-        )
-        XCTAssertNil(MLXInferenceCore.SSDStreamingErrorLatch.shared.consume(), "latch must be drained cleanly")
+        // Part A: unload() invalidates Run 1 while it unwinds with a latched SSD error;
+        // state must stay .idle, latch must be drained, and a newly loaded healthy model must succeed.
+        do {
+            let gate = AsyncGate()
+            let corruptedModel = MockLanguageModel(
+                vocabSize: 16,
+                mode: .sequence([1], repeatLast: true),
+                stepDelaySeconds: 0.015,
+                onForward: { stepIndex in
+                    if stepIndex == 0 {
+                        MLXInferenceCore.SSDStreamingErrorLatch.shared.set(
+                            MLXInferenceCore.SSDStreamingError(
+                                underlyingError: NSError(
+                                    domain: "InferenceEngineGenerationTests",
+                                    code: 5,
+                                    userInfo: [NSLocalizedDescriptionKey: "stale pread from unloaded model"]
+                                )
+                            )
+                        )
+                    }
+                }
+            )
+            let engine = makeEngine(model: corruptedModel, table: [1: "a"], modelId: "mock/corrupted")
+
+            let stream1 = engine.generate(
+                messages: [.user("unload-during-corrupted-run")],
+                config: GenerationConfig(maxTokens: 50, temperature: 0.0)
+            )
+            let consumer1 = Task {
+                var count = 0
+                for await _ in stream1 {
+                    count += 1
+                    if count == 1 {
+                        await gate.signalEnteredAndWaitForRelease()
+                    }
+                }
+                return count
+            }
+
+            guard await gate.waitUntilEntered() else {
+                gate.release()
+                consumer1.cancel()
+                engine.unload()
+                return
+            }
+
+            engine.unload()
+            gate.release()
+            _ = try await awaitWithTimeout(consumer1, label: "unload-stale-latch consumer1", onTimeout: { gate.release() })
+
+            XCTAssertEqual(engine.state, .idle, "unwinding SSD error after unload() must preserve .idle")
+            XCTAssertNil(engine.corruptedModelId, "unwinding SSD error after unload() must not set corruptedModelId")
+            XCTAssertNil(MLXInferenceCore.SSDStreamingErrorLatch.shared.consume(), "unload() unwind must drain latch")
+
+            // Now load a fresh healthy model and verify it runs cleanly without false corruption.
+            let healthyModel = MockLanguageModel(vocabSize: 16, mode: .sequence([2], repeatLast: true))
+            let healthyContext = ModelContext(
+                configuration: ModelConfiguration(id: "mock/healthy"),
+                model: healthyModel,
+                processor: FixedProcessor(),
+                tokenizer: TableTokenizer(table: [2: "b"])
+            )
+            engine.setLoadedContainerForTesting(ModelContainer(context: healthyContext), modelId: "mock/healthy")
+
+            let healthyTask = Task {
+                var out = ""
+                for await tok in engine.generate(
+                    messages: [.user("healthy")],
+                    config: GenerationConfig(maxTokens: 4, temperature: 0.0)
+                ) {
+                    out += tok.text
+                }
+                return out
+            }
+            let out2 = try await awaitWithTimeout(healthyTask, label: "post-unload healthy run")
+            XCTAssertEqual(out2, "bbbb")
+            XCTAssertNil(engine.corruptedModelId)
+            XCTAssertEqual(engine.state, .ready(modelId: "mock/healthy"))
+        }
+
+        // Part B: load(otherDir) invalidates Run 1 with a latched SSD error without poisoning the new load.
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("swiftlm-stale-latch-load-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            try "{}".write(to: tempDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+            let gate = AsyncGate()
+            let oldModel = MockLanguageModel(
+                vocabSize: 16,
+                mode: .sequence([1], repeatLast: true),
+                stepDelaySeconds: 0.015,
+                onForward: { stepIndex in
+                    if stepIndex == 0 {
+                        MLXInferenceCore.SSDStreamingErrorLatch.shared.set(
+                            MLXInferenceCore.SSDStreamingError(
+                                underlyingError: NSError(
+                                    domain: "InferenceEngineGenerationTests",
+                                    code: 5,
+                                    userInfo: [NSLocalizedDescriptionKey: "stale pread before load"]
+                                )
+                            )
+                        )
+                    }
+                }
+            )
+            let engine = makeEngine(model: oldModel, table: [1: "a"], modelId: "mock/old")
+            let stream1 = engine.generate(
+                messages: [.user("load-during-corrupted-run")],
+                config: GenerationConfig(maxTokens: 50, temperature: 0.0)
+            )
+            let consumer1 = Task {
+                var count = 0
+                for await _ in stream1 {
+                    count += 1
+                    if count == 1 {
+                        await gate.signalEnteredAndWaitForRelease()
+                    }
+                }
+                return count
+            }
+
+            guard await gate.waitUntilEntered() else {
+                gate.release()
+                consumer1.cancel()
+                engine.stopGeneration()
+                return
+            }
+
+            gate.release()
+            await engine.load(modelId: tempDir.path)
+            _ = try await awaitWithTimeout(consumer1, label: "load-stale-latch consumer1", onTimeout: { gate.release() })
+
+            XCTAssertNil(
+                engine.corruptedModelId,
+                "stale SSD latch from an invalidated run must not flag corruption after load()"
+            )
+            XCTAssertNil(MLXInferenceCore.SSDStreamingErrorLatch.shared.consume())
+        }
     }
 
     @MainActor
@@ -1557,7 +1830,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
 
         // Load a local directory (takes the already-downloaded / loadVerifiedModel path).
         await engine.load(modelId: tempDir.path)
-        _ = await consumer.value
+        _ = try await awaitWithTimeout(consumer, label: "load-cancel consumer")
 
         let countAfterLoad = model.forwardCount
         try? await Task.sleep(nanoseconds: 80_000_000)
@@ -1594,7 +1867,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
 
         let missingPath = "/private/tmp/swiftlm-missing-\(UUID().uuidString)/model"
         await engine2.load(modelId: missingPath)
-        await consumer2.value
+        try await awaitWithTimeout(consumer2, label: "missing-path load-cancel consumer2")
 
         let countAfterMissingLoad = model2.forwardCount
         try? await Task.sleep(nanoseconds: 80_000_000)
@@ -1636,7 +1909,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
     }
 
     @MainActor
-    func testLoadRefusedBySeriousThermalStateDoesNotCancelActiveGeneration() async {
+    func testLoadRefusedBySeriousThermalStateDoesNotCancelActiveGeneration() async throws {
         let model = MockLanguageModel(
             vocabSize: 16,
             mode: .sequence([1], repeatLast: true),
@@ -1668,7 +1941,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
         }
         XCTAssertTrue(msg.contains("too hot"), "unexpected error message: \(msg)")
 
-        let output = await consumer.value
+        let output = try await awaitWithTimeout(consumer, label: "thermal-refused-load consumer")
         XCTAssertEqual(
             output, String(repeating: "x", count: 12),
             "refused thermal load() must not cancel or truncate the running generation"
@@ -1680,7 +1953,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
     }
 
     @MainActor
-    func testLoadOfAlreadyLoadedModelWhileGeneratingIsNoOp() async {
+    func testLoadOfAlreadyLoadedModelWhileGeneratingIsNoOp() async throws {
         let model = MockLanguageModel(
             vocabSize: 16,
             mode: .sequence([1], repeatLast: true),
@@ -1708,7 +1981,7 @@ final class InferenceEngineGenerationTests: XCTestCase {
         await engine.load(modelId: "mock/model")
         XCTAssertEqual(engine.state, .generating)
 
-        let output = await consumer.value
+        let output = try await awaitWithTimeout(consumer, label: "same-model-load consumer")
         XCTAssertEqual(
             output, String(repeating: "x", count: 12),
             "load() of the already-loaded model during generation must not truncate the reply"

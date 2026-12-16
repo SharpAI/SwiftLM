@@ -20,6 +20,13 @@ jobs:
           submodules: recursive
           fetch-depth: 0  # Full history — needed for `git rev-list --count HEAD` (build number)
 
+      # mlx-swift-lm needs Swift tools 6.2; the macos-15 default Xcode ships 6.1.
+      - name: Select Xcode 26 (Swift 6.2)
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
+
+      - name: Install Metal Toolchain
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
       - name: Generate Xcode Project
         run: |
           # See generate_xcodeproj.py's header comment: without these, every

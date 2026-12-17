@@ -68,17 +68,40 @@ public final class ModelDownloadManager: ObservableObject {
 
     // MARK: Persistence
     private let lastModelKey = "swiftlm.lastLoadedModelId"
+    private let userDefaults: UserDefaults
     public var lastLoadedModelId: String? {
-        get { UserDefaults.standard.string(forKey: lastModelKey) }
-        set { UserDefaults.standard.set(newValue, forKey: lastModelKey) }
+        get { userDefaults.string(forKey: lastModelKey) }
+        set { userDefaults.set(newValue, forKey: lastModelKey) }
     }
 
     // MARK: Network monitoring
-    private let monitor = NWPathMonitor()
+    private let monitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "com.sharpai.swiftlm.netmonitor")
 
     // MARK: In-flight download tasks
+    typealias SnapshotAttempt = @Sendable (
+        _ modelId: String,
+        _ attempt: Int,
+        _ progressHandler: @escaping @Sendable (_ fractionCompleted: Double, _ completedBytes: Int64) -> Void
+    ) async throws -> Void
+
+    private let snapshotAttempt: SnapshotAttempt
+    private let sleep: @Sendable (UInt64) async throws -> Void
+    private let deleteModelStorage: (String) throws -> Void
+    private let refreshStorageOnChange: Bool
     private var downloadTasks: [String: Task<Void, Error>] = [:]
+    /// Monotonic token per model ID so cancelled or superseded downloads cannot
+    /// overwrite progress, clear a newer download's banner, or corrupt state on unwind.
+    private var downloadTokenCounter: UInt64 = 0
+    private var downloadTokens: [String: UInt64] = [:]
+
+    internal func hasActiveDownloadTask(for modelId: String) -> Bool {
+        downloadTasks[modelId] != nil
+    }
+
+    internal var activeDownloadTokenCount: Int {
+        downloadTokens.count
+    }
 
     // MARK: iOS RAM budget
     /// On iOS, use 40% (conservative, avoids jetsam) or 55% in Performance Mode.
@@ -92,18 +115,71 @@ public final class ModelDownloadManager: ObservableObject {
         #endif
     }
 
-    public init() {
-        startNetworkMonitor()
-        refresh()
+    public convenience init() {
+        self.init(
+            snapshotAttempt: { modelId, attempt, progressHandler in
+                try await Self.defaultSnapshotAttempt(
+                    modelId: modelId,
+                    attempt: attempt,
+                    progressHandler: progressHandler
+                )
+            },
+            sleep: { try await Task.sleep(nanoseconds: $0) },
+            deleteModelStorage: { try ModelStorage.delete($0) },
+            userDefaults: .standard,
+            refreshStorageOnChange: true,
+            startMonitoring: true
+        )
+    }
+
+    init(
+        snapshotAttempt: @escaping SnapshotAttempt,
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        deleteModelStorage: @escaping (String) throws -> Void = { _ in },
+        userDefaults: UserDefaults = .standard,
+        refreshStorageOnChange: Bool = false,
+        startMonitoring: Bool = false
+    ) {
+        self.snapshotAttempt = snapshotAttempt
+        self.sleep = sleep
+        self.deleteModelStorage = deleteModelStorage
+        self.userDefaults = userDefaults
+        self.refreshStorageOnChange = refreshStorageOnChange
+        self.monitor = startMonitoring ? NWPathMonitor() : nil
+        if startMonitoring {
+            startNetworkMonitor()
+        }
+        if refreshStorageOnChange {
+            refresh()
+        }
     }
 
     deinit {
-        monitor.cancel()
+        monitor?.cancel()
+    }
+
+    private nonisolated static func defaultSnapshotAttempt(
+        modelId: String,
+        attempt: Int,
+        progressHandler: @escaping @Sendable (_ fractionCompleted: Double, _ completedBytes: Int64) -> Void
+    ) async throws {
+        #if os(macOS)
+        let hub = HubApi(downloadBase: ModelStorage.cacheRoot)
+        print("[ModelDownloadManager] Calling hub.snapshot for \(modelId)")
+        _ = try await hub.snapshot(
+            from: modelId,
+            matching: ["*.safetensors", "*.json", "*.model", "*.txt", "*.tiktoken"],
+            progressHandler: { @Sendable progress in
+                progressHandler(progress.fractionCompleted, progress.completedUnitCount)
+            }
+        )
+        #endif
     }
 
     // MARK: — Network Monitoring
 
     private func startNetworkMonitor() {
+        guard let monitor else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -228,8 +304,11 @@ public final class ModelDownloadManager: ObservableObject {
 
     /// Delete a model and free disk space (including any partial downloads).
     public func delete(_ modelId: String) throws {
-        try ModelStorage.delete(modelId)
-        refresh()
+        cancelDownload(modelId: modelId)
+        try deleteModelStorage(modelId)
+        if refreshStorageOnChange {
+            refresh()
+        }
         if lastLoadedModelId == modelId { lastLoadedModelId = nil }
     }
 
@@ -253,29 +332,33 @@ public final class ModelDownloadManager: ObservableObject {
         print("[ModelDownloadManager] startDownload called for \(modelId)")
         downloadTasks[modelId]?.cancel()
 
-        let task = Task<Void, Error> {
+        downloadTokenCounter &+= 1
+        let token = downloadTokenCounter
+        downloadTokens[modelId] = token
+
+        // Register 0% progress synchronously on @MainActor so UI banners and
+        // incompleteDownloads filtering immediately observe this download as active,
+        // and an immediate cancelDownload() cannot be raced by a deferred 0% write.
+        print("[ModelDownloadManager] Registering 0% progress for \(modelId)")
+        activeDownloads[modelId] = ModelDownloadProgress(
+            modelId: modelId,
+            fractionCompleted: 0.0,
+            currentFile: "Preparing download...",
+            speedMBps: nil
+        )
+        incompleteDownloads.removeAll { $0.id == modelId }
+
+        let snapshotAttempt = self.snapshotAttempt
+        let sleep = self.sleep
+        let refreshOnComplete = self.refreshStorageOnChange
+
+        // Inherit @MainActor so synchronous startDownload -> cancelDownload cancels before
+        // the task starts its first network/snapshot attempt.
+        let task = Task<Void, Error> { [weak self] in
             print("[ModelDownloadManager] Task started for \(modelId)")
-            // Instantly register 0% progress so UI banners appear immediately
-            // before the Hub API computes the file snapshot.
-            Task { @MainActor [weak self] in
-                if self?.activeDownloads[modelId] == nil {
-                    print("[ModelDownloadManager] Registering 0% progress for \(modelId)")
-                    self?.activeDownloads[modelId] = ModelDownloadProgress(
-                        modelId: modelId,
-                        fractionCompleted: 0.0,
-                        currentFile: "Preparing download...",
-                        speedMBps: nil
-                    )
-                }
-            }
 
             do {
-                defer {
-                    print("[ModelDownloadManager] Defer executing, removing activeDownload for \(modelId)")
-                    Task { @MainActor [weak self] in
-                        self?.activeDownloads.removeValue(forKey: modelId)
-                    }
-                }
+                try Task.checkCancellation()
 
                 #if !os(macOS)
                 try await ModelDownloader.shared.download(
@@ -283,11 +366,15 @@ public final class ModelDownloadManager: ObservableObject {
                     retryConfig: retryConfig
                 ) { [weak self] fp in
                     Task { @MainActor [weak self] in
-                        self?.activeDownloads[modelId] = ModelDownloadProgress(
+                        self?.updateDownloadProgressIfCurrent(
                             modelId: modelId,
-                            fractionCompleted: fp.overallFraction,
-                            currentFile: fp.fileName,
-                            speedMBps: fp.speedBytesPerSec.map { $0 / 1_000_000 }
+                            token: token,
+                            progress: ModelDownloadProgress(
+                                modelId: modelId,
+                                fractionCompleted: fp.overallFraction,
+                                currentFile: fp.fileName,
+                                speedMBps: fp.speedBytesPerSec.map { $0 / 1_000_000 }
+                            )
                         )
                     }
                 }
@@ -296,37 +383,36 @@ public final class ModelDownloadManager: ObservableObject {
                 // files and HTTP Range headers. We add retry for transient failures.
                 let speedTracker = DownloadSpeedTracker()
                 var lastError: Error?
-                for attempt in 0...retryConfig.maxRetries {
+                let maxRetries = max(retryConfig.maxRetries, 0)
+                for attempt in 0...maxRetries {
+                    try Task.checkCancellation()
                     do {
                         if attempt > 0 {
                             let delay = retryConfig.delay(for: attempt - 1)
-                            print("[ModelDownloadManager] Retry \(attempt)/\(retryConfig.maxRetries) for \(modelId) after \(String(format: "%.1f", delay))s")
-                            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                            print("[ModelDownloadManager] Retry \(attempt)/\(maxRetries) for \(modelId) after \(String(format: "%.1f", delay))s")
+                            try await sleep(UInt64(delay * 1_000_000_000))
                             try Task.checkCancellation()
                             speedTracker.reset()
                         }
 
-                        let hub = HubApi(downloadBase: ModelStorage.cacheRoot)
-                        print("[ModelDownloadManager] Calling hub.snapshot for \(modelId)")
-                        _ = try await hub.snapshot(
-                            from: modelId,
-                            matching: ["*.safetensors", "*.json", "*.model", "*.txt", "*.tiktoken"],
-                            progressHandler: { @Sendable [weak self] progress in
-                                // Feed cumulative bytes into the EWMA tracker
-                                speedTracker.record(totalBytes: progress.completedUnitCount)
-                                let smoothedSpeed = speedTracker.speedBytesPerSec
+                        try await snapshotAttempt(modelId, attempt) { [weak self] pct, completedBytes in
+                            // Feed cumulative bytes into the EWMA tracker
+                            speedTracker.record(totalBytes: completedBytes)
+                            let smoothedSpeed = speedTracker.speedBytesPerSec
 
-                                Task { @MainActor [weak self] in
-                                    let pct = progress.fractionCompleted
-                                    self?.activeDownloads[modelId] = ModelDownloadProgress(
+                            Task { @MainActor [weak self] in
+                                self?.updateDownloadProgressIfCurrent(
+                                    modelId: modelId,
+                                    token: token,
+                                    progress: ModelDownloadProgress(
                                         modelId: modelId,
                                         fractionCompleted: pct,
                                         currentFile: attempt > 0 ? "(retry \(attempt))" : "",
                                         speedMBps: smoothedSpeed.map { $0 / 1_000_000 }
                                     )
-                                }
+                                )
                             }
-                        )
+                        }
                         print("[ModelDownloadManager] hub.snapshot FINISHED SUCCESSFULLY for \(modelId)")
                         lastError = nil
                         break  // Success
@@ -345,7 +431,7 @@ public final class ModelDownloadManager: ObservableObject {
                                  .timedOut, .cannotConnectToHost, .dnsLookupFailed:
                                 continue
                             default:
-                                if attempt >= retryConfig.maxRetries { throw error }
+                                if attempt >= maxRetries { throw error }
                                 continue
                             }
                         }
@@ -356,13 +442,25 @@ public final class ModelDownloadManager: ObservableObject {
                 if let error = lastError { throw error }
                 #endif
 
-                Task { @MainActor [weak self] in
-                    self?.activeDownloads.removeValue(forKey: modelId)
-                    self?.lastLoadedModelId = modelId
-                    self?.refresh()
+                try Task.checkCancellation()
+
+                let wasCurrent = self?.finishDownloadIfCurrent(
+                    modelId: modelId,
+                    token: token,
+                    succeeded: true,
+                    refreshOnComplete: refreshOnComplete
+                ) ?? false
+                if !wasCurrent {
+                    try Task.checkCancellation()
                 }
             } catch {
                 print("\n[ModelDownloadManager] HuggingFace Download Failed for \(modelId): \(error.localizedDescription)\n")
+                _ = self?.finishDownloadIfCurrent(
+                    modelId: modelId,
+                    token: token,
+                    succeeded: false,
+                    refreshOnComplete: false
+                )
                 throw error
             }
         }
@@ -371,8 +469,38 @@ public final class ModelDownloadManager: ObservableObject {
         return task
     }
 
+    private func updateDownloadProgressIfCurrent(
+        modelId: String,
+        token: UInt64,
+        progress: ModelDownloadProgress
+    ) {
+        guard downloadTokens[modelId] == token else { return }
+        activeDownloads[modelId] = progress
+    }
+
+    @discardableResult
+    private func finishDownloadIfCurrent(
+        modelId: String,
+        token: UInt64,
+        succeeded: Bool,
+        refreshOnComplete: Bool
+    ) -> Bool {
+        guard downloadTokens[modelId] == token else { return false }
+        downloadTokens.removeValue(forKey: modelId)
+        downloadTasks.removeValue(forKey: modelId)
+        activeDownloads.removeValue(forKey: modelId)
+        if succeeded {
+            lastLoadedModelId = modelId
+            if refreshOnComplete {
+                refresh()
+            }
+        }
+        return true
+    }
+
     /// Cancel an in-progress download.
     public func cancelDownload(modelId: String) {
+        downloadTokens.removeValue(forKey: modelId)
         downloadTasks[modelId]?.cancel()
         downloadTasks.removeValue(forKey: modelId)
         activeDownloads.removeValue(forKey: modelId)

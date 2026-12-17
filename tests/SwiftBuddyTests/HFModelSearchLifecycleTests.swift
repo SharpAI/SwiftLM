@@ -21,36 +21,6 @@ final class HFModelSearchLifecycleTests: XCTestCase {
         }
     }
 
-    private final class AsyncGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var waiters: [CheckedContinuation<Void, Never>] = []
-        private var opened = false
-
-        func wait() async {
-            await withCheckedContinuation { cont in
-                lock.lock()
-                if opened {
-                    lock.unlock()
-                    cont.resume()
-                    return
-                }
-                waiters.append(cont)
-                lock.unlock()
-            }
-        }
-
-        func open() {
-            lock.lock()
-            opened = true
-            let toResume = waiters
-            waiters.removeAll()
-            lock.unlock()
-            for cont in toResume {
-                cont.resume()
-            }
-        }
-    }
-
     private final class Flag: @unchecked Sendable {
         private let lock = NSLock()
         private var value = false
@@ -203,14 +173,17 @@ final class HFModelSearchLifecycleTests: XCTestCase {
 
     @MainActor
     func testModelIDWithSpacesAndUnicodeInPageDoesNotCrashDetailFetch() async {
+        let log = RequestLog()
         let pageData = encodeModels([
-            ("org/Qwen 2.5 模型-4bit", ["safetensors"]),
+            ("org/Qwen 2.5 模型#1", ["safetensors"]),
+            ("org/../secret", ["safetensors"]),
             ("mlx-community/Clean-7B-4bit", ["safetensors"]),
         ])
         let detailData = #"{"usedStorage": 4200000000}"#.data(using: .utf8)!
 
         let service = HFModelSearchService(
             fetchData: { [self] url in
+                log.record(url)
                 if url.path == "/api/models" {
                     return (pageData, self.httpResponse(url: url))
                 }
@@ -220,15 +193,30 @@ final class HFModelSearchLifecycleTests: XCTestCase {
         )
 
         service.search(query: "qwen", sort: .trending)
-        let finished = await waitUntil("search with spaces/unicode model ID finishes") {
-            !service.isSearching && service.results.count == 2
+        let finished = await waitUntil("search with spaces/unicode/reserved model IDs finishes") {
+            !service.isSearching && service.results.count == 3
         }
         guard finished else { return }
 
         XCTAssertNil(service.errorMessage)
-        XCTAssertEqual(service.results.map(\.id), ["org/Qwen 2.5 模型-4bit", "mlx-community/Clean-7B-4bit"])
+        let detailRequests = log.snapshot().filter { $0.path != "/api/models" }
+        XCTAssertEqual(
+            Set(detailRequests.map(\.absoluteString)),
+            Set([
+                "https://huggingface.co/api/models/org/Qwen%202.5%20%E6%A8%A1%E5%9E%8B%231",
+                "https://huggingface.co/api/models/mlx-community/Clean-7B-4bit",
+            ]),
+            "Detail requests must percent-encode reserved characters in-path and skip traversal IDs"
+        )
+        XCTAssertTrue(detailRequests.allSatisfy { $0.fragment == nil && $0.query == nil })
+        XCTAssertEqual(service.results.map(\.id), [
+            "org/Qwen 2.5 模型#1",
+            "org/../secret",
+            "mlx-community/Clean-7B-4bit",
+        ])
         XCTAssertEqual(service.results[0].usedStorage, 4_200_000_000)
-        XCTAssertEqual(service.results[1].usedStorage, 4_200_000_000)
+        XCTAssertNil(service.results[1].usedStorage)
+        XCTAssertEqual(service.results[2].usedStorage, 4_200_000_000)
     }
 
     @MainActor
@@ -285,13 +273,13 @@ final class HFModelSearchLifecycleTests: XCTestCase {
         let detailData = #"{"usedStorage": 1000000000}"#.data(using: .utf8)!
         let nextURL = "https://huggingface.co/api/models?cursor=page2&limit=20"
 
-        let loadMoreStarted = AsyncGate()
+        let loadMoreStarted = Flag()
         let loadMoreCancelled = Flag()
 
         let service = HFModelSearchService(
             fetchData: { [self] url in
                 if url.absoluteString == nextURL {
-                    loadMoreStarted.open()
+                    loadMoreStarted.set()
                     do {
                         try await Task.sleep(nanoseconds: 5_000_000_000)
                     } catch {
@@ -324,7 +312,8 @@ final class HFModelSearchLifecycleTests: XCTestCase {
         guard page1Done else { return }
 
         service.loadMore()
-        await loadMoreStarted.wait()
+        let started = await waitUntil("loadMore request starts") { loadMoreStarted.isSet }
+        guard started else { return }
 
         // Replace with a failing search while loadMore() is in flight.
         service.search(query: "replacement", sort: .trending)
@@ -337,6 +326,64 @@ final class HFModelSearchLifecycleTests: XCTestCase {
         XCTAssertEqual(service.results.count, 0)
         XCTAssertFalse(service.hasMore, "Failed replacement search must not inherit stale hasMore")
         XCTAssertEqual(service.errorMessage, "HuggingFace API unavailable")
+    }
+
+    @MainActor
+    func testLoadMoreDuringDebounceWindowDoesNotFetchPreviousCursor() async {
+        let log = RequestLog()
+        let firstItems = (1...20).map { ("mlx-community/First-\($0)-4bit", ["safetensors"] as [String]?) }
+        let stalePage2Items = [("mlx-community/StalePage2-1-4bit", ["safetensors"] as [String]?)]
+        let secondItems = [("mlx-community/Second-1-4bit", ["safetensors"] as [String]?)]
+        let firstData = encodeModels(firstItems)
+        let stalePage2Data = encodeModels(stalePage2Items)
+        let secondData = encodeModels(secondItems)
+        let detailData = #"{"usedStorage": 1000000000}"#.data(using: .utf8)!
+        let oldNextURL = "https://huggingface.co/api/models?cursor=first_p2&limit=20"
+
+        let service = HFModelSearchService(
+            fetchData: { [self] url in
+                log.record(url)
+                if url.absoluteString == oldNextURL {
+                    return (stalePage2Data, self.httpResponse(url: url))
+                }
+                if url.path == "/api/models",
+                   let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "search" })?.value {
+                    if query == "second" {
+                        return (secondData, self.httpResponse(url: url))
+                    }
+                    return (
+                        firstData,
+                        self.httpResponse(url: url, headers: ["Link": "<\(oldNextURL)>; rel=\"next\""])
+                    )
+                }
+                return (detailData, self.httpResponse(url: url))
+            },
+            debounceNanoseconds: 150_000_000
+        )
+
+        service.search(query: "first", sort: .trending)
+        let firstDone = await waitUntil("first debounced search finishes") {
+            !service.isSearching && service.hasMore && service.results.count == 20
+        }
+        guard firstDone else { return }
+
+        // Start a new search and immediately call loadMore() inside the debounce window.
+        service.search(query: "second", sort: .trending)
+        XCTAssertFalse(service.hasMore, "Starting a new search must synchronously clear hasMore")
+        service.loadMore()
+
+        let secondDone = await waitUntil("second debounced search finishes") {
+            !service.isSearching && service.results.map(\.id).contains("mlx-community/Second-1-4bit")
+        }
+        guard secondDone else { return }
+
+        XCTAssertFalse(
+            log.snapshot().map(\.absoluteString).contains(oldNextURL),
+            "loadMore() during debounce must not fetch the previous query's cursor"
+        )
+        XCTAssertEqual(service.results.map(\.id), ["mlx-community/Second-1-4bit"])
+        XCTAssertFalse(service.hasMore)
     }
 
     @MainActor

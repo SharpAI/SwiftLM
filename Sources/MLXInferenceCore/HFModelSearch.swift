@@ -195,6 +195,8 @@ public final class HFModelSearchService: ObservableObject {
         debounceTask?.cancel()
         loadMoreTask?.cancel()
         loadMoreTask = nil
+        nextPageUrlString = nil
+        hasMore = false
         generation += 1
         let sleepNanoseconds = debounceNanoseconds
         debounceTask = Task {

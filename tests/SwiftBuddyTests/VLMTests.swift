@@ -7,9 +7,11 @@ final class VLMTests: XCTestCase {
     func testVLM_VisionFlagLoadsVLMFactory() async throws {
         let accumulated = try await captureStartupOutput(arguments: [
             "--model", "mlx-community/Qwen2-VL-2B-Instruct-4bit", "--vision",
-        ])
-        let found = accumulated.contains("Loading") || accumulated.contains("VLM")
-        XCTAssertTrue(found, "Output should indicate VLM is loading. Got: \(accumulated)")
+        ], until: ["Loading VLM"])
+        XCTAssertTrue(
+            accumulated.contains("Loading VLM"),
+            "Output should indicate VLM is loading. Got: \(accumulated)"
+        )
     }
 
     // Feature 2: a known VLM checkpoint loads as a VLM without --vision.
@@ -23,17 +25,20 @@ final class VLMTests: XCTestCase {
     func testVLM_AutoDetectsLFM25WithoutVisionFlag() async throws {
         let accumulated = try await captureStartupOutput(arguments: [
             "--model", "LiquidAI/LFM2.5-VL-450M-MLX-4bit",
-        ], timeout: 20.0)
+        ], until: ["Loading VLM"], timeout: 20.0)
 
         XCTAssertTrue(
-            accumulated.contains("Auto-detected VLM config")
-                || accumulated.contains("Loading VLM"),
-            "Output should indicate VLM auto-detection/loading. Got: \(accumulated)"
+            accumulated.contains("Loading VLM"),
+            "Output should reach VLM loading. Got: \(accumulated)"
         )
     }
 
+    // Reads output until one of `markers` appears, the process exits (remaining output is
+    // drained), or `timeout` elapses. The watchdog terminates a silent process so that the
+    // blocking availableData call always returns.
     private func captureStartupOutput(
         arguments: [String],
+        until markers: [String],
         timeout: TimeInterval = 15.0
     ) async throws -> String {
         let process = Process()
@@ -44,9 +49,14 @@ final class VLMTests: XCTestCase {
 
         let debugExecutableURL = projectRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/SwiftLM")
         let releaseExecutableURL = projectRoot.appendingPathComponent(".build/release/SwiftLM")
-        let executableURL = FileManager.default.fileExists(atPath: debugExecutableURL.path)
-            ? debugExecutableURL
-            : releaseExecutableURL
+        // Prefer a binary with mlx.metallib next to it; otherwise the first existing one.
+        let candidates = [debugExecutableURL, releaseExecutableURL].filter {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
+        let executableURL = candidates.first {
+            FileManager.default.fileExists(
+                atPath: $0.deletingLastPathComponent().appendingPathComponent("mlx.metallib").path)
+        } ?? candidates.first ?? debugExecutableURL
 
         guard FileManager.default.fileExists(atPath: executableURL.path) else {
             XCTFail("Could not find SwiftLM executable at \(debugExecutableURL.path)")
@@ -61,23 +71,29 @@ final class VLMTests: XCTestCase {
         process.standardError = pipe
 
         try process.run()
+        let watchdog = DispatchWorkItem {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
         defer {
+            watchdog.cancel()
             if process.isRunning {
                 process.terminate()
             }
         }
 
-        let start = Date()
         var accumulated = ""
-        while Date().timeIntervalSince(start) < timeout {
+        while true {
             let data = pipe.fileHandleForReading.availableData
-            if !data.isEmpty {
-                accumulated += String(data: data, encoding: .utf8) ?? ""
-                if accumulated.contains("Loading") || accumulated.contains("VLM") {
-                    break
-                }
-            } else {
-                try await Task.sleep(nanoseconds: 50_000_000)
+            // Empty data is EOF: the process exited, or the watchdog terminated it.
+            if data.isEmpty {
+                break
+            }
+            accumulated += String(data: data, encoding: .utf8) ?? ""
+            if markers.contains(where: { accumulated.contains($0) }) {
+                break
             }
         }
 

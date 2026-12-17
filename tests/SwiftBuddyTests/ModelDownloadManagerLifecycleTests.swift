@@ -790,4 +790,115 @@ final class ModelDownloadManagerLifecycleTests: XCTestCase {
             XCTAssertEqual(error.code, 401)
         }
     }
+
+    @MainActor
+    func testThrowingDeleteAfterCancellingActiveDownloadRethrowsAndRestoresIncompleteRow() async {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let modelId = "org/delete-throws-partial"
+        let partialEntry = ModelStorage.IncompleteDownload(
+            id: modelId,
+            cacheDirectory: URL(fileURLWithPath: "/private/tmp/swiftlm-test-delete-throws"),
+            downloadedBytes: 54_321,
+            lastModified: Date()
+        )
+        let entered = AsyncGate()
+        let release = AsyncGate()
+        let scanCalls = LockedBox(0)
+        let deletedIds = LockedBox<[String]>([])
+        let expectedDeleteError = NSError(domain: "StorageDeleteError", code: 513)
+
+        let manager = ModelDownloadManager(
+            snapshotAttempt: { _, _, _ in
+                entered.open()
+                await release.wait()
+                throw URLError(.cancelled)
+            },
+            sleep: { _ in },
+            deleteModelStorage: { id in
+                deletedIds.withLock { $0.append(id) }
+                throw expectedDeleteError
+            },
+            scanStorage: {
+                scanCalls.withLock { $0 += 1 }
+                return ModelDownloadManager.StorageScanResult(
+                    scanned: [],
+                    incomplete: [partialEntry],
+                    unrecognized: []
+                )
+            },
+            userDefaults: defaults,
+            refreshStorageOnChange: true
+        )
+        defer { release.open() }
+
+        XCTAssertTrue(manager.hasIncompleteDownload(modelId), "initial scan should populate incompleteDownloads")
+        manager.lastLoadedModelId = modelId
+
+        // 1. Start resuming the partial download, then fail delete(_:) after cancelling the active task.
+        let task = manager.resumeDownload(modelId: modelId)
+        defer { task.cancel() }
+        XCTAssertNotNil(manager.activeDownloads[modelId])
+        XCTAssertFalse(manager.hasIncompleteDownload(modelId), "active download should hide incomplete row")
+
+        let didEnter = await waitUntil { entered.isOpened }
+        XCTAssertTrue(didEnter, "snapshotAttempt should have started")
+        guard didEnter else { return }
+
+        let scansBeforeDelete = scanCalls.get()
+        do {
+            try manager.delete(modelId)
+            XCTFail("delete(_:) must rethrow the storage deletion error")
+        } catch let error as NSError {
+            XCTAssertEqual(error.domain, expectedDeleteError.domain)
+            XCTAssertEqual(error.code, expectedDeleteError.code)
+        }
+
+        XCTAssertEqual(deletedIds.get(), [modelId])
+        XCTAssertNil(manager.activeDownloads[modelId], "failed delete must still have cancelled active download")
+        XCTAssertFalse(manager.hasActiveDownloadTask(for: modelId))
+        XCTAssertEqual(manager.activeDownloadTokenCount, 0)
+        XCTAssertEqual(manager.lastLoadedModelId, modelId, "failed delete must not clear lastLoadedModelId")
+
+        let restored = await waitUntil {
+            scanCalls.get() > scansBeforeDelete && manager.hasIncompleteDownload(modelId)
+        }
+        XCTAssertTrue(restored, "throwing delete(_:) after cancelling an active download must rescan and restore incompleteDownloads")
+        XCTAssertEqual(
+            manager.incompleteDownloads.first(where: { $0.id == modelId })?.downloadedBytes,
+            54_321
+        )
+
+        // Release the cancelled task and confirm clean CancellationError unwind without disturbing state.
+        release.open()
+        guard let taskResult = await awaitTaskWithTimeout(task) else { return }
+        switch taskResult {
+        case .success:
+            XCTFail("cancelled active download must fail with CancellationError")
+        case .failure(let error):
+            XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+        }
+
+        XCTAssertNil(manager.activeDownloads[modelId])
+        XCTAssertTrue(manager.hasIncompleteDownload(modelId))
+
+        // 2. A throwing delete(_:) when no active download was cancelled still rethrows without an extra rescan.
+        let scansBeforeIdleDelete = scanCalls.get()
+        do {
+            try manager.delete(modelId)
+            XCTFail("idle delete(_:) must rethrow the storage deletion error")
+        } catch let error as NSError {
+            XCTAssertEqual(error.domain, expectedDeleteError.domain)
+            XCTAssertEqual(error.code, expectedDeleteError.code)
+        }
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(
+            scanCalls.get(),
+            scansBeforeIdleDelete,
+            "throwing delete(_:) with no cancelled active download must not trigger an extra rescan"
+        )
+        XCTAssertTrue(manager.hasIncompleteDownload(modelId))
+    }
 }

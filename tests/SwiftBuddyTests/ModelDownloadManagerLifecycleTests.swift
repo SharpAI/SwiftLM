@@ -491,8 +491,9 @@ final class ModelDownloadManagerLifecycleTests: XCTestCase {
             },
             sleep: { _ in
                 sleepEntered.open()
+                // Return normally after unblocking so production's post-sleep
+                // `try Task.checkCancellation()` is what aborts the retry.
                 await sleepRelease.wait()
-                try Task.checkCancellation()
             },
             userDefaults: defaults
         )
@@ -520,5 +521,273 @@ final class ModelDownloadManagerLifecycleTests: XCTestCase {
         XCTAssertNil(manager.activeDownloads[modelId])
         XCTAssertFalse(manager.hasActiveDownloadTask(for: modelId))
         XCTAssertEqual(manager.activeDownloadTokenCount, 0)
+    }
+
+    @MainActor
+    func testFailedAndCancelledResumeRestoreIncompleteDownloadRowWithoutStaleTaskInterference() async {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let modelId = "org/partial-resume"
+        let partialEntry = ModelStorage.IncompleteDownload(
+            id: modelId,
+            cacheDirectory: URL(fileURLWithPath: "/private/tmp/swiftlm-test-partial"),
+            downloadedBytes: 12_345,
+            lastModified: Date()
+        )
+        let scanCalls = LockedBox(0)
+
+        // 1. Failed Resume (401 auth error) restores the incompleteDownloads row via refreshInBackground().
+        let run1Entered = AsyncGate()
+        let run1Release = AsyncGate()
+        let run2Entered = AsyncGate()
+        let run2Release = AsyncGate()
+        let run3Entered = AsyncGate()
+        let run3Release = AsyncGate()
+        let callCounter = LockedBox(0)
+
+        let manager = ModelDownloadManager(
+            snapshotAttempt: { _, _, _ in
+                let idx = callCounter.withLock { v -> Int in
+                    v += 1
+                    return v
+                }
+                switch idx {
+                case 1:
+                    // Immediate 401 failure on first Resume.
+                    throw NSError(domain: "AuthError", code: 401)
+                case 2:
+                    // Superseded download that fails with 401 after run 3 starts.
+                    run1Entered.open()
+                    await run1Release.wait()
+                    throw NSError(domain: "AuthError", code: 401)
+                case 3:
+                    // Superseding download that fails offline (URLError.notConnectedToInternet).
+                    run2Entered.open()
+                    await run2Release.wait()
+                    throw URLError(.notConnectedToInternet)
+                default:
+                    // Resumed download that the user cancels.
+                    run3Entered.open()
+                    await run3Release.wait()
+                }
+            },
+            sleep: { _ in },
+            scanStorage: {
+                scanCalls.withLock { $0 += 1 }
+                return ModelDownloadManager.StorageScanResult(
+                    scanned: [],
+                    incomplete: [partialEntry],
+                    unrecognized: []
+                )
+            },
+            userDefaults: defaults,
+            refreshStorageOnChange: true
+        )
+        defer {
+            run1Release.open()
+            run2Release.open()
+            run3Release.open()
+        }
+
+        XCTAssertTrue(manager.hasIncompleteDownload(modelId), "initial scan should populate incompleteDownloads")
+
+        // 1. Failed Resume (401) removes the row while active, then restores it on failure.
+        let retryNone = DownloadRetryConfig(maxRetries: 0, initialDelaySeconds: 0.01, maxDelaySeconds: 0.01)
+        let failedAuthTask = manager.startDownload(modelId: modelId, retryConfig: retryNone)
+        XCTAssertFalse(manager.hasIncompleteDownload(modelId), "active download should hide incomplete row")
+
+        guard let authResult = await awaitTaskWithTimeout(failedAuthTask) else { return }
+        switch authResult {
+        case .success:
+            XCTFail("expected 401 auth failure")
+        case .failure(let error as NSError):
+            XCTAssertEqual(error.domain, "AuthError")
+            XCTAssertEqual(error.code, 401)
+        }
+
+        let restoredAfterAuth = await waitUntil { manager.hasIncompleteDownload(modelId) }
+        XCTAssertTrue(restoredAfterAuth, "failed Resume (401) must restore incompleteDownloads row")
+        XCTAssertNil(manager.activeDownloads[modelId])
+
+        // 2. Superseded task failing must NOT trigger a rescan or re-add the row while the newer task is active.
+        let staleTask = manager.startDownload(modelId: modelId, retryConfig: retryNone)
+        defer { staleTask.cancel() }
+        let staleStarted = await waitUntil { run1Entered.isOpened }
+        XCTAssertTrue(staleStarted)
+        guard staleStarted else { return }
+
+        let newerTask = manager.startDownload(modelId: modelId, retryConfig: retryNone)
+        defer { newerTask.cancel() }
+        let newerStarted = await waitUntil { run2Entered.isOpened }
+        XCTAssertTrue(newerStarted)
+        guard newerStarted else { return }
+
+        let scansBeforeStaleFail = scanCalls.get()
+        run1Release.open()
+        guard let staleResult = await awaitTaskWithTimeout(staleTask) else { return }
+        switch staleResult {
+        case .success:
+            XCTFail("expected stale task failure")
+        case .failure(let error as NSError):
+            XCTAssertEqual(error.domain, "AuthError")
+            XCTAssertEqual(error.code, 401)
+        }
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(
+            scanCalls.get(),
+            scansBeforeStaleFail,
+            "superseded task failure must not trigger a storage rescan"
+        )
+        XCTAssertNotNil(manager.activeDownloads[modelId], "newer download must remain active")
+        XCTAssertFalse(manager.hasIncompleteDownload(modelId), "incomplete row must stay hidden while newer download runs")
+
+        // When the current (newer) download fails offline, the incomplete row must reappear.
+        run2Release.open()
+        guard let offlineResult = await awaitTaskWithTimeout(newerTask) else { return }
+        switch offlineResult {
+        case .success:
+            XCTFail("expected offline URLError failure")
+        case .failure(let error as URLError):
+            XCTAssertEqual(error.code, .notConnectedToInternet)
+        case .failure(let error):
+            XCTFail("unexpected error: \(error)")
+        }
+
+        let restoredAfterOffline = await waitUntil { manager.hasIncompleteDownload(modelId) }
+        XCTAssertTrue(restoredAfterOffline, "failed Resume (offline) must restore incompleteDownloads row")
+        XCTAssertNil(manager.activeDownloads[modelId])
+
+        // 3. Cancelling a resumed download also restores the incompleteDownloads row.
+        let cancelledResumeTask = manager.resumeDownload(modelId: modelId)
+        defer { cancelledResumeTask.cancel() }
+        XCTAssertFalse(manager.hasIncompleteDownload(modelId))
+        let cancelRunStarted = await waitUntil { run3Entered.isOpened }
+        XCTAssertTrue(cancelRunStarted)
+        guard cancelRunStarted else { return }
+
+        manager.cancelDownload(modelId: modelId)
+        run3Release.open()
+        guard let cancelResult = await awaitTaskWithTimeout(cancelledResumeTask) else { return }
+        switch cancelResult {
+        case .success:
+            XCTFail("expected CancellationError after cancelDownload")
+        case .failure(let error):
+            XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+        }
+
+        let restoredAfterCancel = await waitUntil { manager.hasIncompleteDownload(modelId) }
+        XCTAssertTrue(restoredAfterCancel, "cancelled Resume must restore incompleteDownloads row")
+        XCTAssertNil(manager.activeDownloads[modelId])
+    }
+
+    @MainActor
+    func testCancelledTransferNormalizesURLErrorCancelledWhilePreservingRealErrors() async throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let retryConfig = DownloadRetryConfig(maxRetries: 2, initialDelaySeconds: 0.01, maxDelaySeconds: 0.05)
+
+        // 1. Deleting a downloading model when URLSession surfaces URLError(.cancelled)
+        // must normalize to CancellationError so callers do not report "Failed to download".
+        let deleteEntered = AsyncGate()
+        let deleteRelease = AsyncGate()
+        let deleteAttempts = LockedBox(0)
+        let manager1 = ModelDownloadManager(
+            snapshotAttempt: { _, _, _ in
+                deleteAttempts.withLock { $0 += 1 }
+                deleteEntered.open()
+                await deleteRelease.wait()
+                throw URLError(.cancelled)
+            },
+            sleep: { _ in },
+            deleteModelStorage: { _ in },
+            userDefaults: defaults
+        )
+        defer { deleteRelease.open() }
+
+        let deleteTask = manager1.startDownload(modelId: "org/delete-url-cancel", retryConfig: retryConfig)
+        defer { deleteTask.cancel() }
+        let entered1 = await waitUntil { deleteEntered.isOpened }
+        XCTAssertTrue(entered1)
+        guard entered1 else { return }
+
+        try manager1.delete("org/delete-url-cancel")
+        deleteRelease.open()
+
+        guard let deleteResult = await awaitTaskWithTimeout(deleteTask) else { return }
+        switch deleteResult {
+        case .success:
+            XCTFail("expected CancellationError when deleted transfer throws URLError.cancelled")
+        case .failure(let error):
+            XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+        }
+        XCTAssertEqual(deleteAttempts.get(), 1, "cancelled transfer must not retry")
+        XCTAssertNil(manager1.activeDownloads["org/delete-url-cancel"])
+        XCTAssertFalse(manager1.hasActiveDownloadTask(for: "org/delete-url-cancel"))
+
+        // 2. cancelDownload() when the transfer surfaces URLError(.cancelled) also normalizes to CancellationError.
+        let cancelEntered = AsyncGate()
+        let cancelRelease = AsyncGate()
+        let manager2 = ModelDownloadManager(
+            snapshotAttempt: { _, _, _ in
+                cancelEntered.open()
+                await cancelRelease.wait()
+                throw URLError(.cancelled)
+            },
+            sleep: { _ in },
+            userDefaults: defaults
+        )
+        defer { cancelRelease.open() }
+
+        let cancelTask = manager2.startDownload(modelId: "org/cancel-url-cancel", retryConfig: retryConfig)
+        defer { cancelTask.cancel() }
+        let entered2 = await waitUntil { cancelEntered.isOpened }
+        XCTAssertTrue(entered2)
+        guard entered2 else { return }
+
+        manager2.cancelDownload(modelId: "org/cancel-url-cancel")
+        cancelRelease.open()
+
+        guard let cancelResult = await awaitTaskWithTimeout(cancelTask) else { return }
+        switch cancelResult {
+        case .success:
+            XCTFail("expected CancellationError when cancelled transfer throws URLError.cancelled")
+        case .failure(let error):
+            XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+        }
+
+        // 3. A genuine non-cancel error coinciding with Task cancellation must be preserved, not masked.
+        let realErrEntered = AsyncGate()
+        let realErrRelease = AsyncGate()
+        let manager3 = ModelDownloadManager(
+            snapshotAttempt: { _, _, _ in
+                realErrEntered.open()
+                await realErrRelease.wait()
+                throw NSError(domain: "AuthError", code: 401)
+            },
+            sleep: { _ in },
+            userDefaults: defaults
+        )
+        defer { realErrRelease.open() }
+
+        let realErrTask = manager3.startDownload(modelId: "org/real-err-on-cancel", retryConfig: retryConfig)
+        defer { realErrTask.cancel() }
+        let entered3 = await waitUntil { realErrEntered.isOpened }
+        XCTAssertTrue(entered3)
+        guard entered3 else { return }
+
+        manager3.cancelDownload(modelId: "org/real-err-on-cancel")
+        realErrRelease.open()
+
+        guard let realErrResult = await awaitTaskWithTimeout(realErrTask) else { return }
+        switch realErrResult {
+        case .success:
+            XCTFail("expected genuine AuthError 401 to be preserved")
+        case .failure(let error as NSError):
+            XCTAssertEqual(error.domain, "AuthError")
+            XCTAssertEqual(error.code, 401)
+        }
     }
 }

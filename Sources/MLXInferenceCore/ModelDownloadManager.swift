@@ -79,6 +79,23 @@ public final class ModelDownloadManager: ObservableObject {
     private let monitorQueue = DispatchQueue(label: "com.sharpai.swiftlm.netmonitor")
 
     // MARK: In-flight download tasks
+    struct StorageScanResult: Sendable {
+        let scanned: [ModelStorage.ScannedModel]
+        let incomplete: [ModelStorage.IncompleteDownload]
+        let unrecognized: [(directory: URL, reason: String)]
+
+        nonisolated static func live() -> StorageScanResult {
+            let scanned = ModelStorage.scanDownloadedModels()
+            let incomplete = ModelStorage.scanIncompleteDownloads()
+            let unrecognized = ModelStorage.diagnoseUnrecognizedDirectories(knownModels: scanned)
+            return StorageScanResult(
+                scanned: scanned,
+                incomplete: incomplete,
+                unrecognized: unrecognized
+            )
+        }
+    }
+
     typealias SnapshotAttempt = @Sendable (
         _ modelId: String,
         _ attempt: Int,
@@ -88,6 +105,7 @@ public final class ModelDownloadManager: ObservableObject {
     private let snapshotAttempt: SnapshotAttempt
     private let sleep: @Sendable (UInt64) async throws -> Void
     private let deleteModelStorage: (String) throws -> Void
+    private let scanStorage: @Sendable () -> StorageScanResult
     private let refreshStorageOnChange: Bool
     private var downloadTasks: [String: Task<Void, Error>] = [:]
     /// Monotonic token per model ID so cancelled or superseded downloads cannot
@@ -126,6 +144,7 @@ public final class ModelDownloadManager: ObservableObject {
             },
             sleep: { try await Task.sleep(nanoseconds: $0) },
             deleteModelStorage: { try ModelStorage.delete($0) },
+            scanStorage: { StorageScanResult.live() },
             userDefaults: .standard,
             refreshStorageOnChange: true,
             startMonitoring: true
@@ -136,6 +155,9 @@ public final class ModelDownloadManager: ObservableObject {
         snapshotAttempt: @escaping SnapshotAttempt,
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
         deleteModelStorage: @escaping (String) throws -> Void = { _ in },
+        scanStorage: @escaping @Sendable () -> StorageScanResult = {
+            StorageScanResult(scanned: [], incomplete: [], unrecognized: [])
+        },
         userDefaults: UserDefaults = .standard,
         refreshStorageOnChange: Bool = false,
         startMonitoring: Bool = false
@@ -143,6 +165,7 @@ public final class ModelDownloadManager: ObservableObject {
         self.snapshotAttempt = snapshotAttempt
         self.sleep = sleep
         self.deleteModelStorage = deleteModelStorage
+        self.scanStorage = scanStorage
         self.userDefaults = userDefaults
         self.refreshStorageOnChange = refreshStorageOnChange
         self.monitor = startMonitoring ? NWPathMonitor() : nil
@@ -219,14 +242,17 @@ public final class ModelDownloadManager: ObservableObject {
         backgroundRefreshTask?.cancel()
         refreshGeneration &+= 1
         let generation = refreshGeneration
+        let scanStorage = self.scanStorage
         backgroundRefreshTask = Task.detached(priority: .utility) { [weak self] in
-            let scanned = ModelStorage.scanDownloadedModels()
-            let incomplete = ModelStorage.scanIncompleteDownloads()
-            let unrecognized = ModelStorage.diagnoseUnrecognizedDirectories(knownModels: scanned)
+            let result = scanStorage()
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.refreshGeneration == generation else { return }
-                self.apply(scanned: scanned, incomplete: incomplete, unrecognized: unrecognized)
+                self.apply(
+                    scanned: result.scanned,
+                    incomplete: result.incomplete,
+                    unrecognized: result.unrecognized
+                )
             }
         }
     }
@@ -236,29 +262,12 @@ public final class ModelDownloadManager: ObservableObject {
         // This result is the newest, so any in-flight background scan is stale.
         backgroundRefreshTask?.cancel()
         refreshGeneration &+= 1
-        let scanned = ModelStorage.scanDownloadedModels()
-        downloadedModels = scanned.map { s in
-            DownloadedModel(
-                id: s.modelId,
-                cacheDirectory: s.cacheDirectory,
-                sizeBytes: s.sizeBytes,
-                modifiedDate: s.modifiedDate
-            )
-        }
-        downloadedModelIDs = Set(downloadedModels.map(\.id))
-        totalDiskUsageBytes = downloadedModels.reduce(0) { $0 + $1.sizeBytes }
-
-        // Scan for interrupted downloads that can be resumed
-        incompleteDownloads = ModelStorage.scanIncompleteDownloads()
-            .filter { incomplete in
-                // Exclude models that are already actively downloading
-                !activeDownloads.keys.contains(incomplete.id)
-            }
-
-        // Issue #110: a folder that looks like a model but fails verification used to
-        // vanish silently, indistinguishable from one the app never looked at. Log the
-        // reason once per distinct set so repeated refreshes stay quiet.
-        logUnrecognized(ModelStorage.diagnoseUnrecognizedDirectories(knownModels: scanned))
+        let result = scanStorage()
+        apply(
+            scanned: result.scanned,
+            incomplete: result.incomplete,
+            unrecognized: result.unrecognized
+        )
     }
 
     private func apply(
@@ -304,8 +313,15 @@ public final class ModelDownloadManager: ObservableObject {
 
     /// Delete a model and free disk space (including any partial downloads).
     public func delete(_ modelId: String) throws {
-        cancelDownload(modelId: modelId)
-        try deleteModelStorage(modelId)
+        let cancelledActive = cancelDownloadInternal(modelId: modelId, refreshIncomplete: false)
+        do {
+            try deleteModelStorage(modelId)
+        } catch {
+            if cancelledActive && refreshStorageOnChange {
+                refreshInBackground()
+            }
+            throw error
+        }
         if refreshStorageOnChange {
             refresh()
         }
@@ -425,7 +441,13 @@ public final class ModelDownloadManager: ObservableObject {
                         // Only retry transient network errors
                         if let urlError = error as? URLError {
                             switch urlError.code {
-                            case .cancelled, .userCancelledAuthentication:
+                            case .cancelled:
+                                if Task.isCancelled {
+                                    print("[ModelDownloadManager] Task was CANCELLED for \(modelId)")
+                                    throw CancellationError()
+                                }
+                                throw error
+                            case .userCancelledAuthentication:
                                 throw error
                             case .notConnectedToInternet, .networkConnectionLost,
                                  .timedOut, .cannotConnectToHost, .dnsLookupFailed:
@@ -448,18 +470,27 @@ public final class ModelDownloadManager: ObservableObject {
                     modelId: modelId,
                     token: token,
                     succeeded: true,
-                    refreshOnComplete: refreshOnComplete
+                    refreshOnChange: refreshOnComplete
                 ) ?? false
                 if !wasCurrent {
                     try Task.checkCancellation()
                 }
+            } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
+                print("[ModelDownloadManager] Task was CANCELLED for \(modelId)")
+                _ = self?.finishDownloadIfCurrent(
+                    modelId: modelId,
+                    token: token,
+                    succeeded: false,
+                    refreshOnChange: refreshOnComplete
+                )
+                throw CancellationError()
             } catch {
                 print("\n[ModelDownloadManager] HuggingFace Download Failed for \(modelId): \(error.localizedDescription)\n")
                 _ = self?.finishDownloadIfCurrent(
                     modelId: modelId,
                     token: token,
                     succeeded: false,
-                    refreshOnComplete: false
+                    refreshOnChange: refreshOnComplete
                 )
                 throw error
             }
@@ -483,7 +514,7 @@ public final class ModelDownloadManager: ObservableObject {
         modelId: String,
         token: UInt64,
         succeeded: Bool,
-        refreshOnComplete: Bool
+        refreshOnChange: Bool
     ) -> Bool {
         guard downloadTokens[modelId] == token else { return false }
         downloadTokens.removeValue(forKey: modelId)
@@ -491,19 +522,35 @@ public final class ModelDownloadManager: ObservableObject {
         activeDownloads.removeValue(forKey: modelId)
         if succeeded {
             lastLoadedModelId = modelId
-            if refreshOnComplete {
+            if refreshOnChange {
                 refresh()
             }
+        } else if refreshOnChange {
+            // Rescan off the main actor so an interrupted/partial download (e.g. a failed
+            // Resume) reappears in `incompleteDownloads` once it is no longer active.
+            refreshInBackground()
         }
         return true
     }
 
     /// Cancel an in-progress download.
     public func cancelDownload(modelId: String) {
-        downloadTokens.removeValue(forKey: modelId)
+        _ = cancelDownloadInternal(modelId: modelId, refreshIncomplete: refreshStorageOnChange)
+    }
+
+    @discardableResult
+    private func cancelDownloadInternal(modelId: String, refreshIncomplete: Bool) -> Bool {
+        let hadTrackedDownload =
+            downloadTokens.removeValue(forKey: modelId) != nil
+            || downloadTasks[modelId] != nil
+            || activeDownloads[modelId] != nil
         downloadTasks[modelId]?.cancel()
         downloadTasks.removeValue(forKey: modelId)
         activeDownloads.removeValue(forKey: modelId)
+        if hadTrackedDownload && refreshIncomplete {
+            refreshInBackground()
+        }
+        return hadTrackedDownload
     }
 
     /// Update progress from an external source (e.g. InferenceEngine's loadContainer callback).

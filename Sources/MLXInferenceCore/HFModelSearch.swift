@@ -151,6 +151,8 @@ public enum HFSizeFilter: CaseIterable, Sendable, Equatable {
 
 @MainActor
 public final class HFModelSearchService: ObservableObject {
+    typealias DataFetcher = @Sendable (URL) async throws -> (Data, URLResponse)
+
     public static let shared = HFModelSearchService()
 
     @Published public var results: [HFModelResult] = []
@@ -162,12 +164,15 @@ public final class HFModelSearchService: ObservableObject {
     private let hfBase = "https://huggingface.co/api/models"
     private let maxFetchTries = 3
     private let pageSize = 20
-    
+    private let fetchData: DataFetcher
+    private let debounceNanoseconds: UInt64
+
     private var nextPageUrlString: String? = nil
     private var currentQuery = ""
     private var currentSort = HFSortOption.trending
     private var currentSizeFilter = HFSizeFilter.all
     private var debounceTask: Task<Void, Never>? = nil
+    private var loadMoreTask: Task<Void, Never>? = nil
     /// Counts searches. A page fetch remembers the count it started under and publishes
     /// nothing once a newer search has started: cancelling the debounce task does not stop
     /// a fetch that is already awaiting the network, and a `loadMore()` fetch is not in
@@ -175,22 +180,34 @@ public final class HFModelSearchService: ObservableObject {
     /// and `isSearching = false` over the search that replaced it.
     private var generation = 0
 
-    private init() {}
+    internal init(
+        fetchData: @escaping DataFetcher = { url in try await URLSession.shared.data(from: url) },
+        debounceNanoseconds: UInt64 = 300_000_000
+    ) {
+        self.fetchData = fetchData
+        self.debounceNanoseconds = debounceNanoseconds
+    }
 
     // MARK: — Public API
 
     /// Debounced search — safe to call on every keystroke.
     public func search(query: String, sort: HFSortOption = .trending, sizeFilter: HFSizeFilter = .all) {
         debounceTask?.cancel()
+        loadMoreTask?.cancel()
+        loadMoreTask = nil
         generation += 1
+        let sleepNanoseconds = debounceNanoseconds
         debounceTask = Task {
-            // 300ms debounce
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            if sleepNanoseconds > 0 {
+                // 300ms debounce by default
+                try? await Task.sleep(nanoseconds: sleepNanoseconds)
+            }
             guard !Task.isCancelled else { return }
             currentQuery = query
             currentSort  = sort
             currentSizeFilter = sizeFilter
             nextPageUrlString = nil
+            hasMore = false
             results = []
             await fetchPage()
         }
@@ -198,24 +215,98 @@ public final class HFModelSearchService: ObservableObject {
 
     /// Load next page of results.
     public func loadMore() {
-        guard hasMore, !isSearching else { return }
-        Task { await fetchPage() }
+        guard hasMore, !isSearching, loadMoreTask == nil, nextPageUrlString != nil else { return }
+        loadMoreTask = Task { await fetchPage() }
+    }
+
+    // MARK: — Parsing & URL Helpers
+
+    /// Extract a trimmed `owner/repo` ID when the user entered a direct repository query,
+    /// rejecting whitespace inside either component, empty leading/trailing slashes, or
+    /// path-traversal / query-delimiter characters.
+    nonisolated static func directRepoId(from query: String) -> String? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let owner = parts[0]
+        let repo = parts[1]
+        guard !owner.isEmpty, !repo.isEmpty else { return nil }
+        let hasInvalidContent: (Substring) -> Bool = { part in
+            part == "." || part == ".."
+                || part.contains(where: { $0.isWhitespace || $0 == "?" || $0 == "#" })
+        }
+        guard !hasInvalidContent(owner), !hasInvalidContent(repo) else { return nil }
+        return "\(owner)/\(repo)"
+    }
+
+    /// Build a percent-encoded HuggingFace model detail URL without force-unwrapping.
+    nonisolated static func modelDetailURL(for modelId: String) -> URL? {
+        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.isEmpty,
+              segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+        else { return nil }
+        guard var url = URL(string: "https://huggingface.co/api/models") else { return nil }
+        for segment in segments {
+            url.appendPathComponent(String(segment), isDirectory: false)
+        }
+        return url
+    }
+
+    /// Extract the `rel="next"` URL from an RFC 8288 `Link` header without crashing on
+    /// malformed brackets (`><`) or splitting URLs that contain commas inside `<...>`.
+    nonisolated static func nextPageURL(fromLinkHeader header: String?) -> String? {
+        guard let header, !header.isEmpty else { return nil }
+        var index = header.startIndex
+        while index < header.endIndex {
+            guard let open = header[index...].firstIndex(of: "<") else { break }
+            let urlStart = header.index(after: open)
+            guard urlStart < header.endIndex,
+                  let close = header[urlStart...].firstIndex(of: ">")
+            else { break }
+            let urlString = String(header[urlStart..<close])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let paramsStart = header.index(after: close)
+            var scan = paramsStart
+            var inQuotes = false
+            while scan < header.endIndex {
+                let ch = header[scan]
+                if ch == "\"" {
+                    inQuotes.toggle()
+                } else if ch == "," && !inQuotes {
+                    break
+                }
+                scan = header.index(after: scan)
+            }
+            let params = header[paramsStart..<scan]
+            let isNext = params.split(separator: ";").contains { param in
+                let kv = param.split(separator: "=", maxSplits: 1)
+                guard kv.count == 2 else { return false }
+                let key = kv[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard key == "rel" else { return false }
+                let rawVal = kv[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                let unquoted = rawVal.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                return unquoted.split(whereSeparator: \.isWhitespace).contains {
+                    $0.lowercased() == "next"
+                }
+            }
+            if isNext, !urlString.isEmpty,
+               let parsed = URL(string: urlString),
+               let scheme = parsed.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" {
+                return urlString
+            }
+            index = scan < header.endIndex ? header.index(after: scan) : header.endIndex
+        }
+        return nil
     }
 
     // MARK: — Private
 
-    /// When the query looks like "owner/repo-name", fetch the model detail directly
-    /// from /api/models/{id} to bypass pipeline_tag and library filtering.
-    private func isDirectRepoQuery(_ query: String) -> Bool {
-        let parts = query.split(separator: "/")
-        return parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty
-    }
-
     private func fetchDirectRepo(_ modelId: String) async -> HFModelResult? {
-        let urlStr = "https://huggingface.co/api/models/\(modelId)"
-        guard let url = URL(string: urlStr) else { return nil }
+        guard let url = Self.modelDetailURL(for: modelId) else { return nil }
         do {
-            let (data, resp) = try await URLSession.shared.data(from: url)
+            let (data, resp) = try await fetchData(url)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
             struct Detail: Decodable {
                 let id: String
@@ -251,8 +342,8 @@ public final class HFModelSearchService: ObservableObject {
         // If the query looks like "owner/model-name" skip search entirely
         // and hit the model detail endpoint. This is needed because the HF
         // search API filters on pipeline_tag which many MLX uploads don't match.
-        if isDirectRepoQuery(currentQuery) {
-            let result = await fetchDirectRepo(currentQuery)
+        if let directId = Self.directRepoId(from: currentQuery) {
+            let result = await fetchDirectRepo(directId)
             if superseded() { return }
             if let result {
                 results = [result]
@@ -263,12 +354,14 @@ public final class HFModelSearchService: ObservableObject {
             }
             isSearching = false
             hasMore = false
+            loadMoreTask = nil
             print("HFSearch: fetchPage finished")
             return
         }
 
         var localResults: [HFModelResult] = []
         var tries = 0
+        let fetcher = self.fetchData
 
         while localResults.count < 10 && tries < maxFetchTries {
             tries += 1
@@ -277,12 +370,12 @@ public final class HFModelSearchService: ObservableObject {
             if let next = nextPageUrlString, let url = URL(string: next) {
                 urlToFetch = url
             } else {
-                var finalQuery = currentQuery
+                var finalQuery = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !strictMLX && !finalQuery.lowercased().contains("mlx") && !finalQuery.isEmpty {
                     finalQuery = finalQuery + " mlx"
                 }
 
-                var components = URLComponents(string: hfBase)!
+                guard var components = URLComponents(string: hfBase) else { break }
                 var queryItems: [URLQueryItem] = [
                     // NOTE: pipeline_tag intentionally omitted — many MLX uploads use
                     // text2text-generation, feature-extraction, etc. Filtering by
@@ -301,28 +394,19 @@ public final class HFModelSearchService: ObservableObject {
                 guard let constructedUrl = components.url else { break }
                 urlToFetch = constructedUrl
             }
-            
+
             do {
-                let (data, response) = try await URLSession.shared.data(from: urlToFetch)
+                let (data, response) = try await fetcher(urlToFetch)
                 if superseded() { return }
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                     errorMessage = "HuggingFace API unavailable"
                     break
                 }
-                
-                nextPageUrlString = nil
-                if let linkHeader = http.value(forHTTPHeaderField: "Link") {
-                    let parts = linkHeader.components(separatedBy: ",")
-                    for part in parts {
-                        if part.contains("rel=\"next\"") {
-                            if let start = part.range(of: "<")?.upperBound,
-                               let end = part.range(of: ">")?.lowerBound {
-                                nextPageUrlString = String(part[start..<end])
-                            }
-                        }
-                    }
-                }
-                
+
+                nextPageUrlString = Self.nextPageURL(
+                    fromLinkHeader: http.value(forHTTPHeaderField: "Link")
+                )
+
                 var page = try JSONDecoder().decode([HFModelResult].self, from: data)
                 let originalPageCount = page.count
 
@@ -341,11 +425,12 @@ public final class HFModelSearchService: ObservableObject {
                     // Fetch usedStorage for each matched model seamlessly without throwing
                     await withTaskGroup(of: (Int, Int64?).self) { group in
                         for i in 0..<page.count {
-                            let safeModelId = page[i].id
+                            guard let detailUrl = Self.modelDetailURL(for: page[i].id) else {
+                                continue
+                            }
                             group.addTask {
-                                let detailUrl = URL(string: "https://huggingface.co/api/models/\(safeModelId)")!
                                 do {
-                                    let (detailData, detailResp) = try await URLSession.shared.data(from: detailUrl)
+                                    let (detailData, detailResp) = try await fetcher(detailUrl)
                                     guard let httpD = detailResp as? HTTPURLResponse, httpD.statusCode == 200 else { return (i, nil) }
                                     struct HFFullDetails: Decodable { let usedStorage: Int64? }
                                     let details = try? JSONDecoder().decode(HFFullDetails.self, from: detailData)
@@ -361,9 +446,9 @@ public final class HFModelSearchService: ObservableObject {
                     localResults.append(contentsOf: page)
                 }
 
-                if originalPageCount < pageSize {
+                if originalPageCount < pageSize || nextPageUrlString == nil {
                     hasMore = false
-                    break // end of HF pagination
+                    break // end of HF pagination — never loop back to page 1 without a next cursor
                 } else {
                     hasMore = true
                 }
@@ -381,10 +466,13 @@ public final class HFModelSearchService: ObservableObject {
 
         if superseded() { return }
         if !localResults.isEmpty {
-            results.append(contentsOf: localResults)
+            var seen = Set(results.map(\.id))
+            let unique = localResults.filter { seen.insert($0.id).inserted }
+            results.append(contentsOf: unique)
         }
 
         isSearching = false
+        loadMoreTask = nil
         print("HFSearch: fetchPage finished")
     }
 }

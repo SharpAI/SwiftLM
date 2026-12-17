@@ -14,9 +14,14 @@ final class AudioTests: XCTestCase {
         let debugExecutableURL = projectRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/SwiftLM")
         let releaseExecutableURL = projectRoot.appendingPathComponent(".build/release/SwiftLM")
         
-        let executableURL = FileManager.default.fileExists(atPath: debugExecutableURL.path) 
-                            ? debugExecutableURL 
-                            : releaseExecutableURL
+        // Prefer a binary with mlx.metallib next to it; otherwise the first existing one.
+        let candidates = [debugExecutableURL, releaseExecutableURL].filter {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
+        let executableURL = candidates.first {
+            FileManager.default.fileExists(
+                atPath: $0.deletingLastPathComponent().appendingPathComponent("mlx.metallib").path)
+        } ?? candidates.first ?? debugExecutableURL
         
         guard FileManager.default.fileExists(atPath: executableURL.path) else {
             XCTFail("Could not find SwiftLM executable at \(debugExecutableURL.path)")

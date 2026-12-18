@@ -148,6 +148,7 @@ final class ChatViewModel: ObservableObject {
             var latestMessages = fullMessages
             var shouldGenerateAgain = true
             var depth = 0
+            var carriedThinking: String? = nil
             
             while shouldGenerateAgain && depth < 3 {
                 guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
@@ -155,7 +156,7 @@ final class ChatViewModel: ObservableObject {
                 depth += 1
 
                 self.streamingText = ""
-                self.thinkingText = nil
+                self.thinkingText = carriedThinking
                 
                 var response = ""
                 var thinking = ""
@@ -165,40 +166,38 @@ final class ChatViewModel: ObservableObject {
 
                     if token.isThinking {
                         thinking += token.text
-                        self.thinkingText = thinking
+                        self.thinkingText = Self.combineThinking(carriedThinking, thinking)
                     } else {
                         response += token.text
                         
                         // Fallback cleanup if the model outputs literal <think>...</think> tags
                         // and the tokenizer isn't setting the isThinking flag correctly.
                         let split = Self.splitRawThinking(from: response)
-                        if let rawThinking = split.thinking {
-                            self.thinkingText = thinking.isEmpty ? rawThinking : "\(thinking)\n\(rawThinking)"
-                            self.streamingText = split.visible
-                        } else {
-                            self.streamingText = response
-                        }
+                        self.thinkingText = Self.combineThinking(carriedThinking, thinking, split.thinking)
+                        self.streamingText = split.visible
                     }
                 }
 
                 guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
 
-                let finalSplit = Self.splitRawThinking(from: response)
-                if let rawThinking = finalSplit.thinking {
-                    self.thinkingText = thinking.isEmpty ? rawThinking : "\(thinking)\n\(rawThinking)"
-                }
-                let visibleResponse = finalSplit.visible
+                let parsed = Self.parseResponse(response)
+                let effectiveThinking = Self.combineThinking(carriedThinking, thinking, parsed.thinking)
+                self.thinkingText = effectiveThinking
 
-                // First, check if there's a tool call in the visible response
-                if let toolCall = ExtractionService.extractToolCall(from: visibleResponse) {
+                // First, check if there's a tool call outside closed <think> blocks
+                if let toolCall = parsed.toolCall {
                     // Extract visible text BEFORE the tool call to save as assistant message
-                    if let startRange = visibleResponse.range(of: "<tool_call>") {
-                        let textBeforeTool = String(visibleResponse[..<startRange.lowerBound])
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !textBeforeTool.isEmpty {
-                            let msg = self.commitAssistantMessage(textBeforeTool, thinkingContent: self.thinkingText)
-                            latestMessages.append(msg)
-                        }
+                    let textBeforeTool = (parsed.visibleBeforeTool ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let toolThinking = Self.combineThinking(carriedThinking, thinking, parsed.thinkingBeforeTool)
+                    if !textBeforeTool.isEmpty {
+                        let msg = self.commitAssistantMessage(textBeforeTool, thinkingContent: toolThinking)
+                        latestMessages.append(msg)
+                        carriedThinking = nil
+                    } else {
+                        // Pure tool-call pass with no pre-tool visible text: carry reasoning forward
+                        // so the follow-up answer preserves it.
+                        carriedThinking = toolThinking
                     }
 
                     // Clear streaming state before awaiting the tool so stopGeneration() cannot
@@ -225,9 +224,10 @@ final class ChatViewModel: ObservableObject {
                 }
 
                 // If no tool call, commit the standard completed message
-                let finalVisible = visibleResponse.trimmingCharacters(in: .whitespacesAndNewlines)
+                let finalVisible = parsed.visible.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalVisible.isEmpty {
-                    self.commitAssistantMessage(finalVisible, thinkingContent: self.thinkingText)
+                    self.commitAssistantMessage(finalVisible, thinkingContent: effectiveThinking)
+                    carriedThinking = nil
                 }
             } // end while
         }
@@ -240,35 +240,123 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    /// Splits inline `<think>...</think>` blocks out of raw response text without crashing
-    /// when a stray `</think>` appears before `<think>`, handling multiple or still-open blocks.
-    static func splitRawThinking(from response: String) -> (visible: String, thinking: String?) {
-        guard response.contains("<think>") else {
-            return (response, nil)
-        }
+    struct ParsedResponse {
+        let visible: String
+        let thinking: String?
+        let toolCall: ToolCall?
+        let visibleBeforeTool: String?
+        let thinkingBeforeTool: String?
+    }
 
+    private static func combineThinking(_ parts: String?...) -> String? {
+        let nonEmpty = parts.compactMap { value -> String? in
+            guard let value, !value.isEmpty else { return nil }
+            return value
+        }
+        return nonEmpty.isEmpty ? nil : nonEmpty.joined(separator: "\n")
+    }
+
+    private static func findFirstValidToolCall(
+        in text: String,
+        from start: String.Index
+    ) -> (range: Range<String.Index>, call: ToolCall)? {
+        var searchStart = start
+        while searchStart < text.endIndex,
+              let openRange = text.range(of: "<tool_call>", range: searchStart..<text.endIndex),
+              let closeRange = text.range(of: "</tool_call>", range: openRange.upperBound..<text.endIndex) {
+            let blockRange = openRange.lowerBound..<closeRange.upperBound
+            if let call = ExtractionService.extractToolCall(from: String(text[blockRange])) {
+                return (blockRange, call)
+            }
+            searchStart = closeRange.upperBound
+        }
+        return nil
+    }
+
+    /// Parses raw response text in a single left-to-right pass so `<think>` and `<tool_call>`
+    /// spans do not interfere:
+    /// - `<tool_call>...</tool_call>` blocks are treated atomically, keeping literal `<think>`
+    ///   inside tool arguments intact.
+    /// - Closed `<think>...</think>` blocks are extracted into `thinking` and skip any example
+    ///   `<tool_call>` cited inside them; closing tags are always searched after `<think>` to
+    ///   avoid inverted-range crashes.
+    /// - An unclosed `<think>` is treated as thinking only at the start of the response before
+    ///   any closed thought or visible text; if a complete `<tool_call>` follows it, the
+    ///   pre-call reasoning is captured and the tool call still executes. Unclosed `<think>`
+    ///   mentions in normal prose remain literal visible text.
+    static func parseResponse(_ response: String) -> ParsedResponse {
         var visible = ""
         var thoughts: [String] = []
+        var extractedToolCall: ToolCall?
+        var visibleBeforeTool: String?
+        var thinkingBeforeTool: String?
         var cursor = response.startIndex
 
         while cursor < response.endIndex {
-            guard let startRange = response.range(of: "<think>", range: cursor..<response.endIndex) else {
-                visible += response[cursor...]
-                break
-            }
+            let nextThink = response.range(of: "<think>", range: cursor..<response.endIndex)
+            let nextTool = response.range(of: "<tool_call>", range: cursor..<response.endIndex)
 
-            visible += response[cursor..<startRange.lowerBound]
-
-            if let endRange = response.range(of: "</think>", range: startRange.upperBound..<response.endIndex) {
-                thoughts.append(String(response[startRange.upperBound..<endRange.lowerBound]))
-                cursor = endRange.upperBound
+            if let toolRange = nextTool, nextThink.map({ toolRange.lowerBound < $0.lowerBound }) ?? true {
+                visible += response[cursor..<toolRange.lowerBound]
+                if let toolEnd = response.range(of: "</tool_call>", range: toolRange.upperBound..<response.endIndex) {
+                    let blockRange = toolRange.lowerBound..<toolEnd.upperBound
+                    if extractedToolCall == nil,
+                       let call = ExtractionService.extractToolCall(from: String(response[blockRange])) {
+                        extractedToolCall = call
+                        visibleBeforeTool = visible
+                        thinkingBeforeTool = thoughts.isEmpty ? nil : thoughts.joined(separator: "\n")
+                    }
+                    visible += response[blockRange]
+                    cursor = toolEnd.upperBound
+                } else {
+                    visible += response[toolRange.lowerBound...]
+                    cursor = response.endIndex
+                }
+            } else if let thinkRange = nextThink {
+                visible += response[cursor..<thinkRange.lowerBound]
+                if let thinkEnd = response.range(of: "</think>", range: thinkRange.upperBound..<response.endIndex) {
+                    thoughts.append(String(response[thinkRange.upperBound..<thinkEnd.lowerBound]))
+                    cursor = thinkEnd.upperBound
+                } else {
+                    let isLeadingThink = thoughts.isEmpty
+                        && visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if isLeadingThink {
+                        if let toolMatch = findFirstValidToolCall(in: response, from: thinkRange.upperBound) {
+                            thoughts.append(String(response[thinkRange.upperBound..<toolMatch.range.lowerBound]))
+                            cursor = toolMatch.range.lowerBound
+                        } else {
+                            thoughts.append(String(response[thinkRange.upperBound...]))
+                            cursor = response.endIndex
+                        }
+                    } else {
+                        // Literal prose mention of `<think>` without a closing tag: keep intact
+                        // and continue scanning so any later `<tool_call>` is still extracted.
+                        visible += response[thinkRange]
+                        cursor = thinkRange.upperBound
+                    }
+                }
             } else {
-                thoughts.append(String(response[startRange.upperBound...]))
-                break
+                visible += response[cursor...]
+                cursor = response.endIndex
             }
         }
 
-        return (visible, thoughts.isEmpty ? nil : thoughts.joined(separator: "\n"))
+        let joinedThinking = thoughts.isEmpty ? nil : thoughts.joined(separator: "\n")
+        return ParsedResponse(
+            visible: visible,
+            thinking: joinedThinking,
+            toolCall: extractedToolCall,
+            visibleBeforeTool: visibleBeforeTool,
+            thinkingBeforeTool: thinkingBeforeTool
+        )
+    }
+
+    /// Splits inline `<think>...</think>` blocks out of raw response text without crashing
+    /// when a stray `</think>` appears before `<think>`, preserving `<tool_call>` payloads
+    /// and literal prose mentions of `<think>`.
+    static func splitRawThinking(from response: String) -> (visible: String, thinking: String?) {
+        let parsed = parseResponse(response)
+        return (parsed.visible, parsed.thinking)
     }
 
     @discardableResult

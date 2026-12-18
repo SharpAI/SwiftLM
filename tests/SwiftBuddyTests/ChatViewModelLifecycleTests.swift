@@ -233,20 +233,31 @@ final class ChatViewModelLifecycleTests: XCTestCase {
         XCTAssertEqual(vm.messages.map(\.content), ["early cancel"])
     }
 
-    // MARK: - 4. Stop -> Send immediately must not be clobbered by unwinding task 1
+    // MARK: - 4. Stop -> Send immediately must not be clobbered when task 1 unwinds AFTER send 2 starts
 
     func testStopFollowedImmediatelyByNewSendIsNotClobberedByUnwindingTask() async {
-        let stream1 = ControlledStream()
+        let builder1Entered = Flag()
+        var builder1Continuation: CheckedContinuation<String, Never>?
         let stream2 = ControlledStream()
-        var callIndex = 0
+        var builderCall = 0
+        var streamCalls = 0
 
         let vm = ChatViewModel(
             tokenStreamFactory: { _, _ in
-                callIndex += 1
-                return callIndex == 1 ? stream1.makeStream() : stream2.makeStream()
+                streamCalls += 1
+                return stream2.makeStream()
             },
             toolCallHandler: { _, _ in "" },
-            identityPayloadBuilder: { _ in "" }
+            identityPayloadBuilder: { _ in
+                builderCall += 1
+                if builderCall == 1 {
+                    builder1Entered.set()
+                    return await withCheckedContinuation { continuation in
+                        builder1Continuation = continuation
+                    }
+                }
+                return ""
+            }
         )
 
         let send1Done = Flag()
@@ -255,15 +266,8 @@ final class ChatViewModelLifecycleTests: XCTestCase {
             send1Done.set()
         }
 
-        guard await waitUntil(description: "stream 1 started", { callIndex == 1 }) else {
-            stream1.finish()
-            send1Task.cancel()
-            return
-        }
-
-        stream1.yield("first partial")
-        guard await waitUntil(description: "stream 1 token visible", { vm.streamingText == "first partial" }) else {
-            stream1.finish()
+        guard await waitUntil(description: "send 1 entered identityPayloadBuilder", { builder1Entered.isSet }) else {
+            builder1Continuation?.resume(returning: "")
             send1Task.cancel()
             return
         }
@@ -271,15 +275,15 @@ final class ChatViewModelLifecycleTests: XCTestCase {
         vm.stopGeneration()
         XCTAssertFalse(vm.isGenerating)
 
-        // Immediately start a second generation before stream 1 finishes unwinding.
+        // Start a second generation while send 1 is still suspended before unwinding.
         let send2Done = Flag()
         let send2Task = Task {
             await vm.send("second")
             send2Done.set()
         }
 
-        guard await waitUntil(description: "stream 2 started", { callIndex == 2 && vm.isGenerating }) else {
-            stream1.finish()
+        guard await waitUntil(description: "stream 2 started", { streamCalls == 1 && vm.isGenerating }) else {
+            builder1Continuation?.resume(returning: "")
             stream2.finish()
             send1Task.cancel()
             send2Task.cancel()
@@ -288,16 +292,16 @@ final class ChatViewModelLifecycleTests: XCTestCase {
 
         stream2.yield("second part 1")
         guard await waitUntil(description: "stream 2 token visible", { vm.streamingText == "second part 1" }) else {
-            stream1.finish()
+            builder1Continuation?.resume(returning: "")
             stream2.finish()
             send1Task.cancel()
             send2Task.cancel()
             return
         }
 
-        // Now finish stream 1; its unwinding task must NOT clobber stream 2's active UI state or duplicate messages.
-        stream1.yield(" stale")
-        stream1.finish()
+        // Prove send 1 genuinely unwinds AFTER send 2 has started and is actively streaming.
+        XCTAssertFalse(send1Done.isSet, "send 1 must still be suspended when send 2 is actively streaming")
+        builder1Continuation?.resume(returning: "stale persona")
         guard await waitUntil(description: "send 1 unwound", { send1Done.isSet }) else {
             stream2.finish()
             send1Task.cancel()
@@ -307,6 +311,7 @@ final class ChatViewModelLifecycleTests: XCTestCase {
 
         XCTAssertTrue(vm.isGenerating, "Unwinding cancelled task must not flip isGenerating off for newer send")
         XCTAssertEqual(vm.streamingText, "second part 1", "Unwinding cancelled task must not clear newer streamingText")
+        XCTAssertEqual(streamCalls, 1, "Unwinding send 1 must not start a competing token stream")
 
         stream2.yield(" + part 2")
         stream2.finish()
@@ -316,8 +321,8 @@ final class ChatViewModelLifecycleTests: XCTestCase {
         }
 
         XCTAssertFalse(vm.isGenerating)
-        XCTAssertEqual(vm.messages.map(\.role), [.user, .assistant, .user, .assistant])
-        XCTAssertEqual(vm.messages.map(\.content), ["first", "first partial", "second", "second part 1 + part 2"])
+        XCTAssertEqual(vm.messages.map(\.role), [.user, .user, .assistant])
+        XCTAssertEqual(vm.messages.map(\.content), ["first", "second", "second part 1 + part 2"])
     }
 
     // MARK: - 5. clearHistory() during active generation leaves memory & SwiftData clean
@@ -624,7 +629,8 @@ final class ChatViewModelLifecycleTests: XCTestCase {
             return
         }
 
-        // Now deterministically unwind send 1 while send 2 is actively streaming.
+        // Now deterministically unwind send 1 AFTER send 2 is actively streaming.
+        XCTAssertFalse(send1Done.isSet, "send 1 must still be unwinding after send 2 starts streaming")
         toolContinuation?.resume(returning: "stale tool output")
         guard await waitUntil(description: "send 1 unwound", { send1Done.isSet }) else {
             stream2.finish()
@@ -656,8 +662,12 @@ final class ChatViewModelLifecycleTests: XCTestCase {
         XCTAssertEqual(invertedClosed.thinking, "plan")
 
         let invertedOpen = ChatViewModel.splitRawThinking(from: "pre</think><think>still thinking")
-        XCTAssertEqual(invertedOpen.visible, "pre</think>")
-        XCTAssertEqual(invertedOpen.thinking, "still thinking")
+        XCTAssertEqual(invertedOpen.visible, "pre</think><think>still thinking")
+        XCTAssertNil(invertedOpen.thinking)
+
+        let leadingOpen = ChatViewModel.splitRawThinking(from: "<think>still thinking")
+        XCTAssertEqual(leadingOpen.visible, "")
+        XCTAssertEqual(leadingOpen.thinking, "still thinking")
 
         let multiBlock = ChatViewModel.splitRawThinking(from: "<think>first</think>A<think>second</think>B")
         XCTAssertEqual(multiBlock.visible, "AB")
@@ -696,5 +706,194 @@ final class ChatViewModelLifecycleTests: XCTestCase {
         )
         XCTAssertEqual(extracted?.name, "ok")
         XCTAssertEqual(extracted?.parameters?["k"] as? String, "v")
+    }
+
+    // MARK: - 13. Tool call arguments containing literal <think> tags still execute cleanly
+
+    func testToolCallWithLiteralThinkTagInArgumentsExecutesWithoutTruncation() async {
+        // Case A: Literal unclosed <think> inside tool arguments.
+        var receivedFactA: String?
+        var passA = 0
+        let vmA = ChatViewModel(
+            tokenStreamFactory: { _, _ in
+                passA += 1
+                let current = passA
+                return AsyncStream { continuation in
+                    if current == 1 {
+                        continuation.yield(GenerationToken(text: "Saving.<tool_call>{\"name\":\"mempalace_save_fact\",\"parameters\":{\"fact\":\"Wrap thoughts in <think> tags\"}}</tool_call>"))
+                    } else {
+                        continuation.yield(GenerationToken(text: "Saved."))
+                    }
+                    continuation.finish()
+                }
+            },
+            toolCallHandler: { name, args in
+                XCTAssertEqual(name, "mempalace_save_fact")
+                receivedFactA = args["fact"] as? String
+                return "ok"
+            },
+            identityPayloadBuilder: { _ in "" }
+        )
+
+        await vmA.send("save note")
+        XCTAssertEqual(passA, 2)
+        XCTAssertEqual(receivedFactA, "Wrap thoughts in <think> tags")
+        XCTAssertEqual(vmA.messages.map(\.role), [.user, .assistant, .tool, .assistant])
+        XCTAssertEqual(vmA.messages.map(\.content), ["save note", "Saving.", "ok", "Saved."])
+
+        // Case B: Closed <think> block followed by tool call whose arguments contain paired <think>...</think>.
+        var receivedFactB: String?
+        var passB = 0
+        let vmB = ChatViewModel(
+            tokenStreamFactory: { _, _ in
+                passB += 1
+                let current = passB
+                return AsyncStream { continuation in
+                    if current == 1 {
+                        continuation.yield(GenerationToken(text: "<think>plan</think>Saving.<tool_call>{\"name\":\"mempalace_save_fact\",\"parameters\":{\"fact\":\"Use <think>foo</think> tags\"}}</tool_call>"))
+                    } else {
+                        continuation.yield(GenerationToken(text: "Done."))
+                    }
+                    continuation.finish()
+                }
+            },
+            toolCallHandler: { _, args in
+                receivedFactB = args["fact"] as? String
+                return "stored"
+            },
+            identityPayloadBuilder: { _ in "" }
+        )
+
+        await vmB.send("save paired note")
+        XCTAssertEqual(passB, 2)
+        XCTAssertEqual(receivedFactB, "Use <think>foo</think> tags")
+        XCTAssertEqual(vmB.messages[1].content, "Saving.")
+        XCTAssertEqual(vmB.messages[1].thinkingContent, "plan")
+        XCTAssertEqual(vmB.messages.last?.content, "Done.")
+    }
+
+    // MARK: - 14. Normal prose mentioning literal <think> tags is not truncated
+
+    func testProseMentioningThinkTagIsNotTruncated() async {
+        // Case A: Closed <think> followed by prose mentioning literal <think>.
+        let vmA = ChatViewModel(
+            tokenStreamFactory: { _, _ in
+                AsyncStream { continuation in
+                    continuation.yield(GenerationToken(text: "<think>plan</think>Wrap reasoning in <think> tags."))
+                    continuation.finish()
+                }
+            },
+            toolCallHandler: { _, _ in "" },
+            identityPayloadBuilder: { _ in "" }
+        )
+
+        await vmA.send("how do think tags work")
+        XCTAssertEqual(vmA.messages.map(\.content), ["how do think tags work", "Wrap reasoning in <think> tags."])
+        XCTAssertEqual(vmA.messages.last?.thinkingContent, "plan")
+
+        // Case B: Plain prose mentioning literal <think> with no prior thinking block.
+        let vmB = ChatViewModel(
+            tokenStreamFactory: { _, _ in
+                AsyncStream { continuation in
+                    continuation.yield(GenerationToken(text: "Wrap reasoning in <think> tags."))
+                    continuation.finish()
+                }
+            },
+            toolCallHandler: { _, _ in "" },
+            identityPayloadBuilder: { _ in "" }
+        )
+
+        await vmB.send("plain prose")
+        XCTAssertEqual(vmB.messages.map(\.content), ["plain prose", "Wrap reasoning in <think> tags."])
+        XCTAssertNil(vmB.messages.last?.thinkingContent)
+    }
+
+    // MARK: - 15. Complete <tool_call> after an unclosed <think> still runs and preserves reasoning
+
+    func testCompleteToolCallAfterUnclosedThinkStillExecutesAndPreservesReasoning() async {
+        var toolCalls = 0
+        var pass = 0
+        let vm = ChatViewModel(
+            tokenStreamFactory: { _, _ in
+                pass += 1
+                let current = pass
+                return AsyncStream { continuation in
+                    if current == 1 {
+                        continuation.yield(GenerationToken(text: "<think>need to list wings first\n<tool_call>{\"name\":\"mempalace_list_wings\",\"parameters\":{}}</tool_call>"))
+                    } else {
+                        continuation.yield(GenerationToken(text: "Wings: Alpha."))
+                    }
+                    continuation.finish()
+                }
+            },
+            toolCallHandler: { name, _ in
+                toolCalls += 1
+                XCTAssertEqual(name, "mempalace_list_wings")
+                return "Alpha"
+            },
+            identityPayloadBuilder: { _ in "" }
+        )
+
+        await vm.send("list wings")
+        XCTAssertEqual(toolCalls, 1)
+        XCTAssertEqual(pass, 2)
+        XCTAssertEqual(vm.messages.map(\.role), [.user, .tool, .assistant])
+        XCTAssertEqual(vm.messages.map(\.content), ["list wings", "Alpha", "Wings: Alpha."])
+        XCTAssertEqual(vm.messages.last?.thinkingContent, "need to list wings first\n")
+    }
+
+    // MARK: - 16. Pure tool-call pass (no visible pre-tool text) preserves reasoning for follow-up answer
+
+    func testPureToolCallPassPreservesReasoningForFollowUpAnswer() async {
+        // Case A: Raw <think>...</think> followed immediately by <tool_call>, pass 2 has no extra thinking.
+        var passA = 0
+        let vmA = ChatViewModel(
+            tokenStreamFactory: { _, _ in
+                passA += 1
+                let current = passA
+                return AsyncStream { continuation in
+                    if current == 1 {
+                        continuation.yield(GenerationToken(text: "<think>check coffee preference</think><tool_call>{\"name\":\"lookup\",\"parameters\":{}}</tool_call>"))
+                    } else {
+                        continuation.yield(GenerationToken(text: "You prefer espresso."))
+                    }
+                    continuation.finish()
+                }
+            },
+            toolCallHandler: { _, _ in "espresso" },
+            identityPayloadBuilder: { _ in "" }
+        )
+
+        await vmA.send("coffee?")
+        XCTAssertEqual(passA, 2)
+        XCTAssertEqual(vmA.messages.map(\.role), [.user, .tool, .assistant])
+        XCTAssertEqual(vmA.messages.last?.content, "You prefer espresso.")
+        XCTAssertEqual(vmA.messages.last?.thinkingContent, "check coffee preference")
+
+        // Case B: Native isThinking tokens across both a pure tool-call pass and the final answer pass.
+        var passB = 0
+        let vmB = ChatViewModel(
+            tokenStreamFactory: { _, _ in
+                passB += 1
+                let current = passB
+                return AsyncStream { continuation in
+                    if current == 1 {
+                        continuation.yield(GenerationToken(text: "step 1", isThinking: true))
+                        continuation.yield(GenerationToken(text: "<tool_call>{\"name\":\"lookup\",\"parameters\":{}}</tool_call>"))
+                    } else {
+                        continuation.yield(GenerationToken(text: "step 2", isThinking: true))
+                        continuation.yield(GenerationToken(text: "Done."))
+                    }
+                    continuation.finish()
+                }
+            },
+            toolCallHandler: { _, _ in "result" },
+            identityPayloadBuilder: { _ in "" }
+        )
+
+        await vmB.send("both passes")
+        XCTAssertEqual(passB, 2)
+        XCTAssertEqual(vmB.messages.last?.content, "Done.")
+        XCTAssertEqual(vmB.messages.last?.thinkingContent, "step 1\nstep 2")
     }
 }

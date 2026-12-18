@@ -514,6 +514,16 @@ public enum ModelStorage {
         public let modifiedDate: Date?
     }
 
+    // FileManager can enumerate through an intermediate symlink, but on macOS
+    // it can fail when the directory being listed is itself the symlink.
+    private static func cacheEntries() -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(
+            at: cacheRoot.resolvingSymlinksInPath(),
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+    }
+
     /// Scan the cache root and return all recognizable downloaded models.
     ///
     /// Recognised layouts, all rooted at `cacheRoot`:
@@ -527,38 +537,30 @@ public enum ModelStorage {
     /// hand and expect them to appear (issue #110). Directories that look like a model
     /// but fail verification are reported by `diagnoseUnrecognizedDirectories()`.
     public static func scanDownloadedModels() -> [ScannedModel] {
-        guard FileManager.default.fileExists(atPath: cacheRoot.path),
-              let contents = try? FileManager.default.contentsOfDirectory(
-                at: cacheRoot,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-              )
-        else { return [] }
-
         var resultsById: [String: ScannedModel] = [:]
-        for dir in contents {
+        for dir in cacheEntries() {
             if dir.lastPathComponent.hasPrefix("models--") {
                 let modelId = dir.lastPathComponent
                     .replacingOccurrences(of: "^models--", with: "", options: .regularExpression)
                     .replacingOccurrences(of: "--", with: "/")
-                addScannedModelIfDownloaded(modelId: modelId, dir: dir, resultsById: &resultsById)
+                addScannedModelIfDownloaded(modelId: modelId, resultsById: &resultsById)
             } else if dir.lastPathComponent.compare("models", options: [.caseInsensitive]) == .orderedSame {
                 guard let organizations = try? FileManager.default.contentsOfDirectory(
                     at: dir,
-                    includingPropertiesForKeys: [.contentModificationDateKey],
+                    includingPropertiesForKeys: nil,
                     options: [.skipsHiddenFiles]
                 ) else { continue }
 
                 for organization in organizations where directoryExists(organization) {
                     guard let modelDirs = try? FileManager.default.contentsOfDirectory(
                         at: organization,
-                        includingPropertiesForKeys: [.contentModificationDateKey],
+                        includingPropertiesForKeys: nil,
                         options: [.skipsHiddenFiles]
                     ) else { continue }
 
                     for modelDir in modelDirs where directoryExists(modelDir) {
                         let modelId = "\(organization.lastPathComponent)/\(modelDir.lastPathComponent)"
-                        addScannedModelIfDownloaded(modelId: modelId, dir: modelDir, resultsById: &resultsById)
+                        addScannedModelIfDownloaded(modelId: modelId, resultsById: &resultsById)
                     }
                 }
             } else if directoryExists(dir) {
@@ -566,17 +568,16 @@ public enum ModelStorage {
                 // holding one (issue #110).
                 let name = dir.lastPathComponent
                 if containsModelConfig(dir) {
-                    addScannedModelIfDownloaded(modelId: name, dir: dir, resultsById: &resultsById)
+                    addScannedModelIfDownloaded(modelId: name, resultsById: &resultsById)
                 } else {
                     let children = (try? FileManager.default.contentsOfDirectory(
                         at: dir,
-                        includingPropertiesForKeys: [.contentModificationDateKey],
+                        includingPropertiesForKeys: nil,
                         options: [.skipsHiddenFiles]
                     )) ?? []
                     for child in children where directoryExists(child) && containsModelConfig(child) {
                         addScannedModelIfDownloaded(
                             modelId: "\(name)/\(child.lastPathComponent)",
-                            dir: child,
                             resultsById: &resultsById
                         )
                     }
@@ -605,14 +606,8 @@ public enum ModelStorage {
         // /private/var) while cacheDirectory builds paths from cacheRoot verbatim,
         // so raw string comparison would report every valid model as unrecognized.
         let recognized = Set((knownModels ?? scanDownloadedModels()).map { canonicalPath($0.cacheDirectory) })
-        guard let contents = try? FileManager.default.contentsOfDirectory(
-            at: cacheRoot,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-
         var findings: [(directory: URL, reason: String)] = []
-        for dir in contents where directoryExists(dir) &&
+        for dir in cacheEntries() where directoryExists(dir) &&
             !(dir.lastPathComponent.compare("models", options: [.caseInsensitive]) == .orderedSame
               && !containsModelConfig(dir)) {
             let candidates = containsModelConfig(dir)
@@ -674,24 +669,27 @@ public enum ModelStorage {
 
     private static func addScannedModelIfDownloaded(
         modelId: String,
-        dir: URL,
         resultsById: inout [String: ScannedModel]
     ) {
-        guard isDownloaded(modelId) else { return }
+        // Verification considers every layout in priority order, regardless of which
+        // directory the scan encountered first. Only scan and size each model once.
+        guard resultsById[modelId] == nil,
+              let content = validatedContentDirectory(for: modelId) else { return }
 
+        // Show in Finder opens the repository root for a Hub snapshot. In all other
+        // layouts the verified content directory is itself the cache directory.
+        let hub = hubCacheDirectoryURL(for: modelId)
+        let snapshots = hub.appendingPathComponent("snapshots", isDirectory: true)
+        // Directory enumeration can resolve a symlink in the cache root (e.g. /var).
+        let parent = content.deletingLastPathComponent()
+        let dir = canonicalPath(parent) == canonicalPath(snapshots) ? hub : content
         let modified = (try? dir.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        let candidate = ScannedModel(
+        resultsById[modelId] = ScannedModel(
             modelId: modelId,
-            cacheDirectory: cacheDirectory(for: modelId) ?? dir,
+            cacheDirectory: dir,
             sizeBytes: sizeOnDisk(for: modelId),
             modifiedDate: modified
         )
-
-        if let existing = resultsById[modelId],
-           (existing.modifiedDate ?? .distantPast) >= (candidate.modifiedDate ?? .distantPast) {
-            return
-        }
-        resultsById[modelId] = candidate
     }
 
     // MARK: — Incomplete Downloads
@@ -716,16 +714,8 @@ public enum ModelStorage {
     /// but are NOT fully downloaded (i.e. `isDownloaded()` returns false, or
     /// the directory contains `.incomplete` files).
     public static func scanIncompleteDownloads() -> [IncompleteDownload] {
-        guard FileManager.default.fileExists(atPath: cacheRoot.path),
-              let contents = try? FileManager.default.contentsOfDirectory(
-                at: cacheRoot,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-              )
-        else { return [] }
-
         var resultsById: [String: IncompleteDownload] = [:]
-        for dir in contents {
+        for dir in cacheEntries() {
             if dir.lastPathComponent.hasPrefix("models--") {
                 let modelId = dir.lastPathComponent
                     .replacingOccurrences(of: "^models--", with: "", options: .regularExpression)

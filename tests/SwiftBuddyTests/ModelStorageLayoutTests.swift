@@ -112,6 +112,49 @@ final class ModelStorageLayoutTests: XCTestCase {
         XCTAssertEqual(scannedIds(), ["mlx-community/Qwen3-32B-4bit"])
     }
 
+    func testScanReportsTheVerifiedCopyEvenWhenTheBrokenCopyIsNewer() throws {
+        let stale = try makeModel(at: "models/org/Model", weightBytes: 0)
+        let copy = try makeModel(at: "org/Model")
+        let copiedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: copiedAt], ofItemAtPath: copy.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: copiedAt.addingTimeInterval(60)], ofItemAtPath: stale.path)
+
+        let scanned = ModelStorage.scanDownloadedModels()
+        XCTAssertEqual(scanned.map(\.modelId), ["org/Model"])
+        XCTAssertEqual(scanned.first?.cacheDirectory, copy)
+        XCTAssertEqual(scanned.first?.modifiedDate, copiedAt)
+        XCTAssertTrue(ModelStorage.diagnoseUnrecognizedDirectories(knownModels: scanned).isEmpty)
+    }
+
+    func testScanReportsTheHubRootForAVerifiedSnapshot() throws {
+        try makeModel(at: "models/org/Model", weightBytes: 0)
+        try makeModel(at: "models--org--Model/snapshots/abc123")
+
+        let scanned = ModelStorage.scanDownloadedModels()
+        XCTAssertEqual(scanned.map(\.modelId), ["org/Model"])
+        let hub = root.appendingPathComponent("models--org--Model", isDirectory: true)
+        XCTAssertEqual(scanned.first?.cacheDirectory, hub)
+    }
+
+    func testScanThroughASymlinkedCacheRoot() throws {
+        let store = root.appendingPathComponent("store", isDirectory: true)
+        let link = root.appendingPathComponent("hub", isDirectory: true)
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: store)
+        ModelStorage.cacheRootOverride = link
+        try makeModel(at: "store/org/Ready")
+        let pending = try makeModel(at: "store/models/org/Pending")
+        try Data().write(to: pending.appendingPathComponent("download.incomplete"))
+        try makeModel(at: "store/org/Broken", weightBytes: 0)
+
+        XCTAssertTrue(ModelStorage.isDownloaded("org/Ready"))
+        XCTAssertEqual(scannedIds(), ["org/Ready"])
+        XCTAssertEqual(ModelStorage.scanIncompleteDownloads().map(\.id), ["org/Pending"])
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories()
+        XCTAssertEqual(findings.map { $0.directory.lastPathComponent }, ["Broken"])
+    }
+
     // MARK: - 3. Things that must still be rejected
 
     func testIncompleteDownloadIsNotListed() throws {

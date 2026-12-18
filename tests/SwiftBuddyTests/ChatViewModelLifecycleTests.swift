@@ -50,25 +50,80 @@ final class ChatViewModelLifecycleTests: XCTestCase {
 
     /// Manual token stream controller for deterministic mid-stream cancellation and race tests.
     private final class ControlledStream {
+        private let lock = NSLock()
         private var continuation: AsyncStream<GenerationToken>.Continuation?
+        // `yield`/`finish` may run before the view model calls `makeStream()` (the factory
+        // runs asynchronously). Such calls are buffered here and replayed in order once the
+        // continuation exists, so an early token is never silently dropped.
+        private var pendingTokens: [GenerationToken] = []
+        private var pendingFinish = false
         let terminated = Flag()
 
         func makeStream() -> AsyncStream<GenerationToken> {
             AsyncStream { continuation in
-                self.continuation = continuation
                 continuation.onTermination = { [terminated] _ in
                     terminated.set()
+                }
+                lock.withLock {
+                    self.continuation = continuation
+                    for token in pendingTokens {
+                        continuation.yield(token)
+                    }
+                    pendingTokens.removeAll()
+                    if pendingFinish {
+                        continuation.finish()
+                    }
                 }
             }
         }
 
         func yield(_ text: String, isThinking: Bool = false) {
-            continuation?.yield(GenerationToken(text: text, isThinking: isThinking))
+            let token = GenerationToken(text: text, isThinking: isThinking)
+            lock.withLock {
+                if let continuation {
+                    continuation.yield(token)
+                } else {
+                    pendingTokens.append(token)
+                }
+            }
         }
 
         func finish() {
-            continuation?.finish()
+            lock.withLock {
+                if let continuation {
+                    continuation.finish()
+                } else {
+                    pendingFinish = true
+                }
+            }
         }
+    }
+
+    /// Regression: a token yielded before `makeStream()` must still be delivered first.
+    func testControlledStreamReplaysYieldBeforeMakeStream() async {
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String?
+            func set(_ newValue: String) { lock.withLock { value = newValue } }
+            var get: String? { lock.withLock { value } }
+        }
+
+        let stream = ControlledStream()
+        stream.yield("early")
+        let source = stream.makeStream()
+
+        let received = Box()
+        let reader = Task {
+            for await token in source {
+                received.set(token.text)
+                return
+            }
+        }
+
+        // Bounded: waitUntil fails the test after its timeout instead of hanging.
+        await waitUntil(description: "early token delivered before makeStream") { received.get != nil }
+        reader.cancel()
+        XCTAssertEqual(received.get, "early")
     }
 
     // MARK: - 1. stopGeneration() must not duplicate assistant reply or run tool calls

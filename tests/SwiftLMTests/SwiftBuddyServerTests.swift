@@ -208,13 +208,55 @@ final class SwiftBuddyServerTests: XCTestCase {
         XCTAssertTrue(cmd.contains("--top-k 40"))
         XCTAssertTrue(cmd.contains("--min-p 0.05"))
         XCTAssertTrue(cmd.contains("--thinking"))
-        XCTAssertTrue(cmd.contains("--seed 42"))
-        XCTAssertTrue(cmd.contains("--kv-bits 4"))
-        XCTAssertTrue(cmd.contains("--kv-group-size 32"))
+        XCTAssertFalse(cmd.contains("--seed"))
+        XCTAssertFalse(cmd.contains("--kv-bits"))
+        XCTAssertFalse(cmd.contains("--kv-group-size"))
         XCTAssertTrue(cmd.contains("--prefill-size 256"))
         XCTAssertTrue(cmd.contains("--repeat-penalty 1.20"))
         XCTAssertTrue(cmd.contains("--parallel 4"))
         XCTAssertTrue(cmd.contains("--api-key <redacted>"))
+    }
+
+    /// Simple model IDs and a host without spaces let the actual server parser
+    /// check each generated option without starting the server or loading a model.
+    private func parseCLI(_ config: GenerationConfig) throws -> MLXServer {
+        let command = buildCLICommand(
+            config: config, host: "127.0.0.1", port: 5413,
+            parallel: 1, apiKeySet: false, modelId: "org/model"
+        )
+        let words = command.split { $0.isWhitespace || $0 == "\\" }
+        return try MLXServer.parse(words.dropFirst(3).map(String.init))
+    }
+
+    func testCLIBuilder_RequestSettingsDoNotBreakStartup() throws {
+        let config = GenerationConfig(seed: 42, kvBits: 4, kvGroupSize: 32)
+        let parsed = try parseCLI(config)
+        XCTAssertEqual(parsed.model, "org/model")
+        XCTAssertEqual(parsed.repeatPenalty, config.repetitionPenalty)
+        XCTAssertFalse(parsed.turboKV, "kv_bits must not silently enable TurboQuant")
+        XCTAssertFalse(parsed.mtp)
+        XCTAssertFalse(parsed.streamExperts)
+    }
+
+    func testCLIBuilder_CarriesEngineOptionsThroughServerParser() throws {
+        var config = GenerationConfig(turboKV: true, streamExperts: true, enableMTP: true)
+        let parsed = try parseCLI(config)
+        XCTAssertTrue(parsed.turboKV)
+        XCTAssertTrue(parsed.streamExperts)
+        XCTAssertTrue(parsed.mtp)
+        XCTAssertEqual(parsed.numMtpTokens, config.numMTPTokens, "The app and CLI have different defaults")
+
+        config.numMTPTokens = 5
+        XCTAssertEqual(try parseCLI(config).numMtpTokens, 5)
+    }
+
+    func testCLIBuilder_QuotesLocalModelPaths() {
+        let cmd = buildCLICommand(
+            config: .default, host: "::1", port: 5413, parallel: 1, apiKeySet: false,
+            modelId: "/Volumes/Sam's SSD/Small Model"
+        )
+        XCTAssertTrue(cmd.contains("--model '/Volumes/Sam'\\''s SSD/Small Model'"))
+        XCTAssertTrue(cmd.contains("--host ::1"))
     }
 
     func testCLIBuilder_NoModelId_UsesPlaceholder() {

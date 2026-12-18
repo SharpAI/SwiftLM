@@ -163,7 +163,7 @@ public final class ExtractionService: ObservableObject {
     // Feature 3: Extract tool call block from LLM stream
     public static func extractToolCall(from text: String) -> ToolCall? {
         guard let startRange = text.range(of: "<tool_call>"),
-              let endRange = text.range(of: "</tool_call>") else {
+              let endRange = text.range(of: "</tool_call>", range: startRange.upperBound..<text.endIndex) else {
             return nil
         }
         

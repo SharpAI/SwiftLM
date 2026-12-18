@@ -196,8 +196,14 @@ public enum ModelStorage {
     /// path applies, so callers keep the normal id-based flow (and its download
     /// behaviour) for everything else.
     public static func localLoadDirectory(for modelId: String) -> URL? {
-        guard materializedDirectory(for: modelId) == nil else { return nil }
-        return validatedContentDirectory(for: modelId)
+        guard let directory = validatedContentDirectory(for: modelId) else { return nil }
+        return localLoadDirectory(for: modelId, validatedDirectory: directory)
+    }
+
+    /// A leftover materialized directory can coexist with a valid copy elsewhere.
+    /// Only use HubApi's id-based loader if the materialized copy itself validated.
+    static func localLoadDirectory(for modelId: String, validatedDirectory: URL) -> URL? {
+        validatedDirectory == materializedDirectoryURL(for: modelId) ? nil : validatedDirectory
     }
 
     /// The first directory for this model whose files actually pass verification.
@@ -208,13 +214,11 @@ public enum ModelStorage {
     /// sit in a hand-copied folder. Callers loading by directory have no download
     /// fallback, so the directory they get must be the one that validated.
     public static func validatedContentDirectory(for modelId: String) -> URL? {
-        guard !hasIncompleteFiles(for: modelId) else { return nil }
-        return modelContentDirectories(for: modelId)
-            .first { validateModelFiles(in: $0, logFailures: false) }
+        validatedContentDirectory(for: modelId, logFailures: false)
     }
 
     public static func isDownloaded(_ modelId: String) -> Bool {
-        verifyModelIntegrity(for: modelId, logFailures: false)
+        validatedContentDirectory(for: modelId) != nil
     }
 
     // MARK: — Model Config Inspection
@@ -280,27 +284,26 @@ public enum ModelStorage {
         validateModelFiles(in: directory, logFailures: true)
     }
 
-    /// Read the raw config.json dictionary for a downloaded model.
     /// Verifies that all required safetensors files are present in the snapshot directory.
     /// This prevents the engine from entering `.ready` state if a download was interrupted or corrupted.
     public static func verifyModelIntegrity(for modelId: String) -> Bool {
-        verifyModelIntegrity(for: modelId, logFailures: true)
+        validatedContentDirectory(for: modelId, logFailures: true) != nil
     }
 
-    private static func verifyModelIntegrity(for modelId: String, logFailures: Bool) -> Bool {
+    static func validatedContentDirectory(for modelId: String, logFailures: Bool) -> URL? {
         if hasIncompleteFiles(for: modelId) {
             if logFailures { print("[ModelStorage] Integrity Check Failed: Incomplete download files remain for \(modelId)") }
-            return false
+            return nil
         }
 
         for directory in modelContentDirectories(for: modelId) {
             if validateModelFiles(in: directory, logFailures: logFailures) {
-                return true
+                return directory
             }
         }
 
         if logFailures { print("[ModelStorage] Integrity Check Failed: No valid model files found for \(modelId)") }
-        return false
+        return nil
     }
 
     private static func modelContentDirectories(for modelId: String) -> [URL] {

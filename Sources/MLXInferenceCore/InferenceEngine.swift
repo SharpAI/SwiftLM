@@ -331,7 +331,7 @@ public final class InferenceEngine: ObservableObject {
         // Resolved once here (not re-checked inside loadVerifiedModel) so the
         // answer can't change between this check and that one.
         if ModelStorage.isLocalDirectoryPath(modelId) {
-            await loadVerifiedModel(modelId: modelId, localDirectory: URL(filePath: modelId))
+            await loadVerifiedModel(modelId: modelId, directory: URL(filePath: modelId), isExplicitLocal: true)
             return
         }
 
@@ -352,12 +352,12 @@ public final class InferenceEngine: ObservableObject {
             return
         }
 
-        guard ModelStorage.verifyModelIntegrity(for: modelId) else {
+        guard let directory = ModelStorage.validatedContentDirectory(for: modelId, logFailures: true) else {
             await downloadThenLoad(modelId: modelId)
             return
         }
 
-        await loadVerifiedModel(modelId: modelId)
+        await loadVerifiedModel(modelId: modelId, directory: directory)
     }
 
     private func downloadThenLoad(modelId: String) async {
@@ -371,7 +371,7 @@ public final class InferenceEngine: ObservableObject {
             try await task.value
             state = .downloading(progress: 1.0, speed: "Verifying...")
 
-            guard ModelStorage.verifyModelIntegrity(for: modelId) else {
+            guard let directory = ModelStorage.validatedContentDirectory(for: modelId, logFailures: true) else {
                 markModelCorrupted(
                     modelId: modelId,
                     message: "Model files are incomplete after download. Choose a recovery option."
@@ -379,7 +379,7 @@ public final class InferenceEngine: ObservableObject {
                 return
             }
 
-            await loadVerifiedModel(modelId: modelId)
+            await loadVerifiedModel(modelId: modelId, directory: directory)
         } catch is CancellationError {
             state = .idle
         } catch {
@@ -387,23 +387,13 @@ public final class InferenceEngine: ObservableObject {
         }
     }
 
-    /// - Parameter localDirectory: pre-resolved by `load()` when `modelId` is
-    ///   itself a directory path (e.g. picked via "Add Local Model…", possibly on
-    ///   an external drive entirely outside `cacheRoot`) — `nil` for every normal
-    ///   HuggingFace-id model. Passed in rather than re-derived here so the two
-    ///   checks can't disagree if the path's existence changes in between (the
-    ///   directory is deleted/unmounted between `load()`'s check and this call).
-    ///
-    ///   Distinct from `ModelStorage.localLoadDirectory(for:)` below: that's for
-    ///   an HF-style "org/name" id whose files were copied by hand into a
-    ///   recognised `cacheRoot`-relative layout (issue #110) rather than
-    ///   downloaded, resolved through the existing `ModelStorage` id-based
-    ///   helpers, which still work for that case unchanged.
-    private func loadVerifiedModel(modelId: String, localDirectory: URL? = nil) async {
+    /// Use the same directory for configuration, expert streaming and context limits.
+    /// Only folders selected directly by the user bypass cache-specific recovery.
+    private func loadVerifiedModel(modelId: String, directory: URL, isExplicitLocal: Bool = false) async {
         dropLoadedModel()
         setLoadingState(progress: 0.05, stage: "Preparing model configuration")
         currentModelId = modelId
-        let explicitLocalDirectory = localDirectory
+        let explicitLocalDirectory = isExplicitLocal ? directory : nil
 
         do {
             let hub = HubApi(downloadBase: ModelStorage.cacheRoot)
@@ -418,10 +408,10 @@ public final class InferenceEngine: ObservableObject {
             // pointing the loader at them would list the model and then re-download it —
             // several GB for a model already on disk. Load such models by directory.
             var config: ModelConfiguration
-            if let explicitLocalDirectory {
-                config = ModelConfiguration(directory: explicitLocalDirectory)
-            } else if let localDirectory = ModelStorage.localLoadDirectory(for: modelId) {
-                config = ModelConfiguration(directory: localDirectory)
+            if let loadDirectory = explicitLocalDirectory
+                ?? ModelStorage.localLoadDirectory(for: modelId, validatedDirectory: directory)
+            {
+                config = ModelConfiguration(directory: loadDirectory)
             } else {
                 config = ModelConfiguration(id: modelId)
             }
@@ -451,9 +441,8 @@ public final class InferenceEngine: ObservableObject {
             let shouldStream = generationConfig.effectiveStreamExperts(defaultingTo: isMoE)
             if shouldStream {
                 config.lazyLoad = true
-                let modelDir = explicitLocalDirectory ?? ModelStorage.snapshotDirectory(for: modelId)
                 ExpertStreamingConfig.shared.activate(
-                    modelDirectory: modelDir,
+                    modelDirectory: directory,
                     useDirectIO: {
                         #if os(macOS)
                         return true
@@ -528,9 +517,7 @@ public final class InferenceEngine: ObservableObject {
 
             // Read the model's actual max context length from config.json
             setLoadingState(progress: 0.98, stage: "Reading model limits")
-            let ctxLen = explicitLocalDirectory.map(ModelStorage.readMaxContextLength(inDirectory:))
-                ?? ModelStorage.readMaxContextLength(for: modelId)
-            if let ctxLen {
+            if let ctxLen = ModelStorage.readMaxContextLength(inDirectory: directory) {
                 self.maxContextWindow = ctxLen
                 print("[InferenceEngine] Model context window: \(ctxLen) tokens")
             } else {

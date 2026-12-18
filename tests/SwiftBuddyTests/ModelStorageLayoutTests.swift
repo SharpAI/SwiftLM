@@ -329,6 +329,33 @@ final class ModelStorageLayoutTests: XCTestCase {
         XCTAssertNil(ModelStorage.localLoadDirectory(for: "mlx-community/Materialized"))
     }
 
+    func testLocalLoadDirectorySkipsBrokenMaterializedCopy() throws {
+        let id = "mlx-community/Mixed"
+        try makeModel(at: "models/\(id)", weightBytes: 0)
+        let copy = try makeModel(at: id)
+
+        XCTAssertTrue(ModelStorage.isDownloaded(id))
+        XCTAssertEqual(ModelStorage.localLoadDirectory(for: id), copy)
+    }
+
+    func testLocalLoadDirectoryPrefersValidMaterializedCopy() throws {
+        let id = "mlx-community/Mixed"
+        try makeModel(at: "models/\(id)")
+        try makeModel(at: id)
+
+        XCTAssertNil(ModelStorage.localLoadDirectory(for: id))
+    }
+
+    func testLocalLoadDirectoryHonorsIncompleteDownloadsAcrossLayouts() throws {
+        let id = "mlx-community/Mixed"
+        let partial = try makeModel(at: "models/\(id)", weightBytes: 0)
+        try Data().write(to: partial.appendingPathComponent("model.safetensors.incomplete"))
+        try makeModel(at: id)
+
+        XCTAssertFalse(ModelStorage.isDownloaded(id))
+        XCTAssertNil(ModelStorage.localLoadDirectory(for: id))
+    }
+
     /// A model that is not on disk at all must not be diverted from the download path.
     func testLocalLoadDirectoryIsNilWhenAbsentOrInvalid() throws {
         XCTAssertNil(ModelStorage.localLoadDirectory(for: "mlx-community/NotThere"))

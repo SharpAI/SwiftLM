@@ -4,7 +4,8 @@
 import Foundation
 
 /// Builds the equivalent `swift run SwiftLM` command string from persisted settings.
-/// Only emits flags that differ from the CLI defaults, keeping the command readable.
+/// Seed and kv_bits are per-request fields. The KV group size setting is
+/// local to SwiftBuddy. None of these are valid startup flags.
 ///
 /// - Parameters:
 ///   - config:  The current `GenerationConfig`.
@@ -24,8 +25,9 @@ public func buildCLICommand(
 ) -> String {
     var parts: [String] = []
 
-    parts.append("--model \(modelId ?? "<model-id>")")
-    parts.append("--host \(host)")
+    let model = modelId.map(shellArgument) ?? "<model-id>"
+    parts.append("--model \(model)")
+    parts.append("--host \(shellArgument(host))")
     parts.append("--port \(port)")
     parts.append("--max-tokens \(config.maxTokens)")
     parts.append("--temp \(String(format: "%.2f", config.temperature))")
@@ -39,23 +41,23 @@ public func buildCLICommand(
     if config.minP > 0 {
         parts.append("--min-p \(String(format: "%.2f", config.minP))")
     }
-    if config.repetitionPenalty != 1.05 {
-        parts.append("--repeat-penalty \(String(format: "%.2f", config.repetitionPenalty))")
-    }
+    // The CLI leaves this unset by default, while SwiftBuddy defaults to 1.05.
+    parts.append("--repeat-penalty \(String(format: "%.2f", config.repetitionPenalty))")
     if config.prefillSize != 512 {
         parts.append("--prefill-size \(config.prefillSize)")
     }
-    if let kvBits = config.kvBits {
-        parts.append("--kv-bits \(kvBits)")
-        if config.kvGroupSize != 64 {
-            parts.append("--kv-group-size \(config.kvGroupSize)")
-        }
+    if config.turboKV {
+        parts.append("--turbo-kv")
+    }
+    if config.streamExperts {
+        parts.append("--stream-experts")
+    }
+    if config.enableMTP {
+        parts.append("--mtp")
+        parts.append("--num-mtp-tokens \(config.numMTPTokens)")
     }
     if config.enableThinking {
         parts.append("--thinking")
-    }
-    if let seed = config.seed {
-        parts.append("--seed \(seed)")
     }
     if parallel > 1 {
         parts.append("--parallel \(parallel)")
@@ -65,4 +67,12 @@ public func buildCLICommand(
     }
 
     return "swift run SwiftLM " + parts.joined(separator: " \\\n  ")
+}
+
+/// Keep simple Hub IDs readable and local paths with spaces or apostrophes in one argument.
+private func shellArgument(_ value: String) -> String {
+    if !value.isEmpty && value.allSatisfy({ $0.isLetter || $0.isNumber || "-._/:".contains($0) }) {
+        return value
+    }
+    return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }

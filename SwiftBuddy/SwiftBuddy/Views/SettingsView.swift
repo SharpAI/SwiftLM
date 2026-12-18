@@ -676,9 +676,14 @@ struct SettingsView: View {
 
                 // ── CLI Equivalent ──────────────────────────────────────────
                 parameterCard("CLI Equivalent") {
-                    Text("Run standalone server with these settings:")
+                    Text("Replace any placeholders before running the standalone server.")
                         .font(.caption2)
                         .foregroundStyle(SwiftBuddyTheme.textTertiary)
+                    if viewModel.config.seed != nil || viewModel.config.kvBits != nil {
+                        Text("Pass seed and kv_bits in chat requests. KV group size only applies in SwiftBuddy.")
+                            .font(.caption2)
+                            .foregroundStyle(SwiftBuddyTheme.textTertiary)
+                    }
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(cliCommand)
@@ -941,8 +946,10 @@ struct SettingsView: View {
 
     /// Build the equivalent `swift run SwiftLM` command from current settings.
     private var cliCommand: String {
-        buildCLICommand(
-            config: viewModel.config,
+        var config = viewModel.config
+        config.streamExperts = effectiveStreamExpertsSetting
+        return buildCLICommand(
+            config: config,
             host: server.host,
             port: server.port,
             parallel: server.startupConfiguration.parallelSlots,

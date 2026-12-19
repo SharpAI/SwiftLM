@@ -117,4 +117,79 @@ final class GenerationSlotTests: XCTestCase {
         await cTask.value
         withExtendedLifetime(slot) {}  // deinit runs here; flag must make it a no-op
     }
+
+    func testWaitCancellableRemovesCancelledWaiterAndPassesSlotToNextWaiter() async throws {
+        let sem = AsyncSemaphore(limit: 1)
+        await sem.wait()  // Request A holds the single slot
+
+        let bTask = Task {
+            try await sem.waitCancellable()
+            await sem.signal()
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let cAcquired = expectation(description: "request C acquired the released slot")
+        let cTask = Task {
+            try await sem.waitCancellable()
+            cAcquired.fulfill()
+            await sem.signal()
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        // Cancel B while A still holds the slot; B must fail promptly without taking a slot.
+        bTask.cancel()
+        do {
+            try await bTask.value
+            XCTFail("expected cancelled waiter B to throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+
+        // Release A's slot; C must receive it immediately.
+        await sem.signal()
+        await fulfillment(of: [cAcquired], timeout: 2)
+        try await cTask.value
+
+        // Semaphore must be back to full capacity (1 free slot).
+        let ok = await waitCompletes(sem)
+        XCTAssertTrue(ok, "semaphore lost capacity after cancelling a queued waiter")
+    }
+
+    func testWaitCancellableThrowsImmediatelyWhenAlreadyCancelledEvenIfSlotIsFree() async throws {
+        let sem = AsyncSemaphore(limit: 1)
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await sem.waitCancellable()
+        }
+        do {
+            try await task.value
+            XCTFail("expected pre-cancelled waitCancellable() to throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+
+        let ok = await waitCompletes(sem)
+        XCTAssertTrue(ok, "pre-cancelled waitCancellable() must not consume a free slot")
+    }
+
+    func testWaitCancellableDoesNotLeakPermitsWhenCancellationRacesSignal() async {
+        let sem = AsyncSemaphore(limit: 1)
+        for _ in 0..<25 {
+            await sem.wait()
+            let waiter = Task {
+                try await sem.waitCancellable()
+                await sem.signal()
+            }
+            await Task.yield()
+            // Race cancellation against signal().
+            async let release: Void = sem.signal()
+            waiter.cancel()
+            await release
+            _ = try? await waiter.value
+
+            let ok = await waitCompletes(sem)
+            XCTAssertTrue(ok, "permit leaked during cancel/signal race")
+            if !ok { return }
+        }
+    }
 }

@@ -2838,9 +2838,7 @@ func handleChatCompletion(
     }
 
     // ── Acquire slot (concurrency limiter) ──
-    await semaphore.wait()
-    await stats.requestStarted()
-    let slot = GenerationSlot(semaphore: semaphore, stats: stats)
+    let slot = try await acquireGenerationSlot(semaphore: semaphore, stats: stats, channel: channel)
     let genStart = Date()
 
     // Pass enable_thinking to the Jinja chat template via additionalContext.
@@ -4962,9 +4960,7 @@ func handleTextCompletion(
     if let seed { MLXRandom.seed(seed) }
     let params = generateParams
 
-    await semaphore.wait()
-    await stats.requestStarted()
-    let slot = GenerationSlot(semaphore: semaphore, stats: stats)
+    let slot = try await acquireGenerationSlot(semaphore: semaphore, stats: stats, channel: channel)
     let genStart = Date()
 
     let userInput = UserInput(prompt: compReq.prompt)
@@ -5285,9 +5281,24 @@ func handleTextNonStreaming(
 // ── AsyncSemaphore — lightweight concurrency limiter ─────────────────────────
 
 actor AsyncSemaphore {
+    private enum Waiter {
+        case uncancellable(CheckedContinuation<Void, Never>)
+        case cancellable(id: UInt64, CheckedContinuation<Void, any Error>)
+
+        func resume() {
+            switch self {
+            case .uncancellable(let continuation):
+                continuation.resume()
+            case .cancellable(_, let continuation):
+                continuation.resume()
+            }
+        }
+    }
+
     private let limit: Int
     private var count: Int
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [Waiter] = []
+    private var nextWaiterID: UInt64 = 0
 
     init(limit: Int) {
         self.limit = limit
@@ -5300,7 +5311,57 @@ actor AsyncSemaphore {
             return
         }
         await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+            waiters.append(.uncancellable(continuation))
+        }
+    }
+
+    /// Waits for a slot like `wait()`, but removes the queued waiter and throws
+    /// `CancellationError` if the calling task is cancelled before acquiring one.
+    /// If `signal()` races with cancellation and hands this waiter a permit anyway,
+    /// the permit is immediately returned via `signal()` before throwing so no slot
+    /// is ever leaked.
+    func waitCancellable() async throws {
+        try Task.checkCancellation()
+        if count > 0 {
+            count -= 1
+            return
+        }
+        let id = nextWaiterID
+        nextWaiterID &+= 1
+        try await withTaskCancellationHandler {
+            try await self.suspendCancellable(id: id)
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    private func suspendCancellable(id: UInt64) async throws {
+        try Task.checkCancellation()
+        if count > 0 {
+            count -= 1
+            return
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            if Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+            } else {
+                waiters.append(.cancellable(id: id, continuation))
+            }
+        }
+        if Task.isCancelled {
+            signal()
+            throw CancellationError()
+        }
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        guard let index = waiters.firstIndex(where: {
+            if case .cancellable(let waiterID, _) = $0 { return waiterID == id }
+            return false
+        }) else { return }
+        let removed = waiters.remove(at: index)
+        if case .cancellable(_, let continuation) = removed {
+            continuation.resume(throwing: CancellationError())
         }
     }
 
@@ -5312,6 +5373,21 @@ actor AsyncSemaphore {
             waiter.resume()
         }
     }
+}
+
+/// Acquires a generation slot, aborting early if the client disconnects or the
+/// calling task is cancelled while waiting in the semaphore queue. Throwing
+/// guarantees no slot was taken and `stats.requestStarted()` was not recorded.
+func acquireGenerationSlot(
+    semaphore: AsyncSemaphore,
+    stats: ServerStats,
+    channel: (any Channel)? = nil
+) async throws -> GenerationSlot {
+    try await cancellingOnClientDisconnect(channel) {
+        try await semaphore.waitCancellable()
+    }
+    await stats.requestStarted()
+    return GenerationSlot(semaphore: semaphore, stats: stats)
 }
 
 /// Holds one slot acquired from ``AsyncSemaphore`` (and optionally the paired
@@ -5431,6 +5507,12 @@ final class DeferredCancellation: @unchecked Sendable {
     private var cancelled = false
     private var cancelTask: (@Sendable () -> Void)?
 
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
     func cancel() {
         lock.lock()
         cancelled = true
@@ -5448,28 +5530,45 @@ final class DeferredCancellation: @unchecked Sendable {
     }
 }
 
-/// Runs `body`, a non-streaming generation, and cancels it if the client disconnects
-/// meanwhile. Cancellation reaches the producer through the generation stream, the
-/// same way it does when an SSE consumer is cancelled: the model stops after the token
-/// in flight, the handler falls out of its loop and releases the slot, and the response
-/// it builds goes to a closed socket. With no channel (tests), `body` just runs.
+/// Runs `body`, a non-streaming generation (or queued slot wait), and cancels it if the
+/// client disconnects or the calling task is cancelled meanwhile. Cancellation reaches the
+/// producer through the generation stream, the same way it does when an SSE consumer is
+/// cancelled: the model stops after the token in flight, the handler falls out of its loop
+/// and releases the slot, and the response it builds goes to a closed socket. With no
+/// channel (tests), `body` just runs.
 func cancellingOnClientDisconnect<T: Sendable>(
     _ channel: (any Channel)?, _ body: @escaping @Sendable () async throws -> T
 ) async throws -> T {
     guard let channel else { return try await body() }
     let cancellation = DeferredCancellation()
     let watch = ClientDisconnectWatch { cancellation.cancel() }
+    var watchInstalled = false
     // Installed before the work starts, so a disconnect in between is not missed. If
     // the channel is already closed the install fails, and the client has left.
     do {
         try await channel.pipeline.addHandler(watch, position: .first).get()
+        watchInstalled = true
     } catch {
         cancellation.cancel()
     }
-    defer { channel.pipeline.removeHandler(watch, promise: nil) }
-    let work = Task { try await body() }
+    defer {
+        if watchInstalled {
+            channel.pipeline.removeHandler(watch, promise: nil)
+        }
+    }
+    if cancellation.isCancelled || Task.isCancelled {
+        throw CancellationError()
+    }
+    let work = Task {
+        if cancellation.isCancelled { throw CancellationError() }
+        return try await body()
+    }
     cancellation.attach(work)
-    return try await work.value
+    return try await withTaskCancellationHandler {
+        try await work.value
+    } onCancel: {
+        cancellation.cancel()
+    }
 }
 
 // ── CORS Middleware ───────────────────────────────────────────────────────────

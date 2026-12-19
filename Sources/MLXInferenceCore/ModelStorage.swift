@@ -605,7 +605,9 @@ public enum ModelStorage {
         // Compare canonical paths: contentsOfDirectory resolves symlinks (/var →
         // /private/var) while cacheDirectory builds paths from cacheRoot verbatim,
         // so raw string comparison would report every valid model as unrecognized.
-        let recognized = Set((knownModels ?? scanDownloadedModels()).map { canonicalPath($0.cacheDirectory) })
+        let scanned = knownModels ?? scanDownloadedModels()
+        let recognized = Set(scanned.map { canonicalPath($0.cacheDirectory) })
+        let listedPaths = Set(scanned.flatMap { [$0.modelId, hubDirName(for: $0.modelId)] })
         var findings: [(directory: URL, reason: String)] = []
         for dir in cacheEntries() where directoryExists(dir) &&
             !(dir.lastPathComponent.compare("models", options: [.caseInsensitive]) == .orderedSame
@@ -616,6 +618,16 @@ public enum ModelStorage {
                     .filter { directoryExists($0) && containsModelConfig($0) }
 
             for candidate in candidates where !recognized.contains(canonicalPath(candidate)) {
+                // The scan lists one directory per ID. A second hand-copied folder
+                // can be valid too, but a broken copy still needs a diagnostic.
+                let relativePath = candidate == dir
+                    ? dir.lastPathComponent
+                    : "\(dir.lastPathComponent)/\(candidate.lastPathComponent)"
+                if listedPaths.contains(relativePath),
+                   validateModelFiles(in: candidate, logFailures: false),
+                   countIncompleteFiles(in: candidate) == 0 {
+                    continue
+                }
                 findings.append((candidate, rejectionReason(for: candidate)))
             }
         }

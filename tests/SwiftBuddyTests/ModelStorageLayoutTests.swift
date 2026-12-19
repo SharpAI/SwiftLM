@@ -346,6 +346,29 @@ final class ModelStorageLayoutTests: XCTestCase {
                       "got: \(findings.map { "\($0.directory.path): \($0.reason)" })")
     }
 
+    func testDiagnosticsAreSilentForValidCopiesOfOneModel() throws {
+        try makeModel(at: "models/org/Example")
+        try makeModel(at: "models--org--Example")
+        try makeModel(at: "org/Example")
+
+        let scanned = ModelStorage.scanDownloadedModels()
+        XCTAssertEqual(scanned.map(\.modelId), ["org/Example"])
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories(knownModels: scanned)
+        XCTAssertTrue(findings.isEmpty, "got: \(findings)")
+    }
+
+    func testDiagnosticsStillExplainBrokenCopiesOfADownloadedModel() throws {
+        try makeModel(at: "models/org/Example")
+        let truncated = try makeModel(at: "org/Example", weightBytes: 32)
+
+        XCTAssertEqual(scannedIds(), ["org/Example"])
+        let findings = ModelStorage.diagnoseUnrecognizedDirectories()
+        XCTAssertEqual(findings.count, 1)
+        XCTAssertEqual(findings.first?.directory.resolvingSymlinksInPath(),
+                       truncated.resolvingSymlinksInPath())
+        XCTAssertEqual(findings.first?.reason, "model.safetensors is truncated (32 bytes)")
+    }
+
     // MARK: - 4b. localLoadDirectory — which models must bypass the id-based loader
     //
     // A model that is on disk in a layout HubApi cannot resolve must be loaded by

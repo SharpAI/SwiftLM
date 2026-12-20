@@ -210,7 +210,7 @@ curl http://127.0.0.1:5413/v1/chat/completions \
 | `--stream-experts` | `false` | **Enable SSD streaming for MoE models** |
 | `--thinking` | `false` | Enable reasoning/thinking mode (Qwen3 etc.) |
 | `--vision` | `false` | Enable VLM mode for image inputs |
-| `--parallel` | `1` | Number of concurrent request slots |
+| `--parallel` | `1` | Number of concurrent request slots (minimum 1) |
 | `--api-key` | *none* | Enable bearer token auth |
 | `--cors` | *none* | Allowed CORS origin (`*` for all) |
 | `--gpu-layers` | `auto` | Number of layers to run on GPU |

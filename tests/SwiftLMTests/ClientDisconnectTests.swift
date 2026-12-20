@@ -178,4 +178,128 @@ final class ClientDisconnectTests: XCTestCase {
         cancellation.attach(task)
         if case .success = await task.result { XCTFail("the task should have been cancelled") }
     }
+
+    func testCancellingParentTaskCancelsWrappedWork() async throws {
+        let channel = NIOAsyncTestingChannel()
+        let terminated = expectation(description: "wrapped work cancelled with parent task")
+        let (stream, producer) = endlessGeneration(terminated: terminated)
+        defer { producer.cancel() }
+        let semaphore = AsyncSemaphore(limit: 1)
+        let slot = await acquiredSlot(semaphore)
+        let stats = ServerStats()
+        await stats.requestStarted()
+
+        let parent = Task {
+            try await cancellingOnClientDisconnect(channel) {
+                try await handleChatNonStreaming(
+                    stream: stream, modelId: "test-model", stopSequences: [], promptTokenCount: 3,
+                    tokenEcho: false, slot: slot, stats: stats, genStart: Date(), prefillStart: Date())
+            }
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        parent.cancel()
+
+        await fulfillment(of: [terminated], timeout: 2)
+        _ = try? await parent.value
+        let snapshot = await stats.snapshot()
+        XCTAssertEqual(snapshot.requestsActive, 0)
+        _ = try await channel.finish()
+    }
+
+    func testClosedChannelSkipsBodyInCancellingOnClientDisconnect() async throws {
+        let channel = NIOAsyncTestingChannel()
+        _ = try await channel.finish()
+        let bodyRan = Counter()
+
+        do {
+            let _: Int = try await cancellingOnClientDisconnect(channel) {
+                bodyRan.increment()
+                return 42
+            }
+            XCTFail("expected CancellationError when the channel is already closed")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(bodyRan.value, 0, "body must not start when the client channel is already closed")
+    }
+
+    func testQueuedRequestAbortsSlotAcquisitionWhenClientDisconnects() async throws {
+        let semaphore = AsyncSemaphore(limit: 1)
+        let stats = ServerStats()
+        let holder = try await acquireGenerationSlot(semaphore: semaphore, stats: stats)
+        var snapshot = await stats.snapshot()
+        XCTAssertEqual(snapshot.requestsActive, 1)
+
+        let channelB = NIOAsyncTestingChannel()
+        let channelC = NIOAsyncTestingChannel()
+        let queuedB = Task {
+            try await acquireGenerationSlot(semaphore: semaphore, stats: stats, channel: channelB)
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let cAcquired = expectation(description: "queued client C acquired slot after holder finished")
+        let queuedC = Task { () -> GenerationSlot in
+            let slot = try await acquireGenerationSlot(semaphore: semaphore, stats: stats, channel: channelC)
+            cAcquired.fulfill()
+            return slot
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        // Client B disconnects while waiting in the queue.
+        try await channelB.testingEventLoop.executeInContext {
+            channelB.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
+        }
+        do {
+            let slotB = try await queuedB.value
+            slotB.release()
+            XCTFail("expected disconnected queued client B to abort with CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        let hasWatchB = try await channelB.testingEventLoop.executeInContext {
+            (try? channelB.pipeline.syncOperations.handler(type: ClientDisconnectWatch.self)) != nil
+        }
+        XCTAssertFalse(hasWatchB)
+        snapshot = await stats.snapshot()
+        XCTAssertEqual(snapshot.requestsActive, 1, "aborted queued request must not count as active")
+
+        // Holder finishes; client C must get the slot directly.
+        await holder.finishStats(fallback: stats)
+        holder.release()
+        await fulfillment(of: [cAcquired], timeout: 2)
+        let slotC = try await queuedC.value
+        let hasWatchC = try await channelC.testingEventLoop.executeInContext {
+            (try? channelC.pipeline.syncOperations.handler(type: ClientDisconnectWatch.self)) != nil
+        }
+        XCTAssertFalse(hasWatchC)
+
+        await slotC.finishStats(fallback: stats)
+        slotC.release()
+        snapshot = await stats.snapshot()
+        XCTAssertEqual(snapshot.requestsActive, 0)
+        _ = try await channelB.finish()
+        _ = try await channelC.finish()
+    }
+
+    func testAcquireGenerationSlotRejectsAlreadyClosedChannelWithoutTakingFreeSlot() async throws {
+        let semaphore = AsyncSemaphore(limit: 1)
+        let stats = ServerStats()
+        let closed = NIOAsyncTestingChannel()
+        _ = try await closed.finish()
+
+        do {
+            let slot = try await acquireGenerationSlot(semaphore: semaphore, stats: stats, channel: closed)
+            slot.release()
+            XCTFail("expected CancellationError on already-closed channel")
+        } catch is CancellationError {
+            // expected
+        }
+
+        let snapshot = await stats.snapshot()
+        XCTAssertEqual(snapshot.requestsActive, 0)
+        // Free slot must still be immediately available to a live client.
+        let liveSlot = try await acquireGenerationSlot(semaphore: semaphore, stats: stats)
+        await liveSlot.finishStats(fallback: stats)
+        liveSlot.release()
+    }
 }

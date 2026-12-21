@@ -618,7 +618,7 @@ struct MLXServer: AsyncParsableCommand {
     @Option(name: .long, help: "Repetition penalty factor (overridable per-request)")
     var repeatPenalty: Float?
 
-    @Option(name: .long, help: "Number of parallel request slots")
+    @Option(name: .long, help: "Number of parallel request slots (minimum 1)")
     var parallel: Int = 1
 
     @Option(name: .long, help: "Reject prompts longer than this many tokens with an OpenAI-style 400 (context_length_exceeded) before prefill. Default: no limit")
@@ -697,6 +697,9 @@ struct MLXServer: AsyncParsableCommand {
     var mtpAssistantModel: String?
 
     func validate() throws {
+        if parallel < 1 {
+            throw ValidationError("--parallel must be at least 1.")
+        }
         if let thinkingBudget, thinkingBudget < 0 {
             throw ValidationError("--thinking-budget must be 0 or more.")
         }

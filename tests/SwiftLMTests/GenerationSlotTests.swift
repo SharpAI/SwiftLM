@@ -27,6 +27,18 @@ final class GenerationSlotTests: XCTestCase {
         }
     }
 
+    // With no initial permit, even the first request queues forever.
+    func testParallelRequiresAtLeastOneSlot() {
+        XCTAssertThrowsError(try MLXServer.parse(["--model", "m", "--parallel", "0"]))
+        XCTAssertThrowsError(try MLXServer.parse(["--model", "m", "--parallel=-1"]))
+    }
+
+    func testParallelDefaultsToOneAndAcceptsPositiveCounts() throws {
+        XCTAssertEqual(try MLXServer.parse(["--model", "m"]).parallel, 1)
+        XCTAssertEqual(try MLXServer.parse(["--model", "m", "--parallel", "1"]).parallel, 1)
+        XCTAssertEqual(try MLXServer.parse(["--model", "m", "--parallel", "4"]).parallel, 4)
+    }
+
     /// Simulates the error path: slot created after `wait()`, then dropped
     /// without an explicit release (scope unwinds on throw). The deinit must
     /// reclaim the slot so the next request can proceed.

@@ -4326,14 +4326,10 @@ func handleChatStreaming(
         var stopped = false
         var firstToken = true
         var tracker = ThinkingStateTracker(startInThinking: enableThinking && thinkingPreOpened)
-        // Raw characters handed to the thinking tracker — not necessarily characters on
-        // the wire, since the tracker may still be holding a partial tag — plus the tail
-        // withheld because it could still open a stop sequence. Counting consumption
-        // rather than chunk offsets is what makes the stop remainder correct regardless
-        // of where chunk boundaries fall. The count is in grapheme clusters, so the
-        // min() clamp at the stop path guards the rare case where a combining mark
-        // arriving in a later chunk merges with the previous one.
-        var emittedTextCount = 0
+        // Count the UTF-8 bytes handed to the thinking tracker, including any
+        // partial tag it still holds. Character counts can change when a later
+        // chunk extends the last grapheme (e.g. a combining mark after "e").
+        var emittedByteCount = 0
         var heldStopTail = ""
         let stopWindow = stopScanWindow(stopSequences)
         // Characters appended since the last stop scan. Usually one chunk, but JSON-mode
@@ -4411,7 +4407,7 @@ func handleChatStreaming(
         // buffered text is preserved so spaces/newlines inside an in-progress JSON string or
         // reasoning block are not dropped across the flush boundary, any ambiguous stop-sequence
         // prefix at the tail is held back in `heldStopTail`, and `fullText` is synced to
-        // `cleaned` so post-flush stop checks and `emittedTextCount` stay aligned even when
+        // `cleaned` so post-flush stop checks and `emittedByteCount` stay aligned even when
         // a hallucinated prefix object or leading whitespace was stripped.
         func flushJSONBuffer(holdStopTail: Bool = false) {
             guard jsonBuffering else { return }
@@ -4437,7 +4433,7 @@ func handleChatStreaming(
                     }
                 }
             }
-            emittedTextCount = surviving.count
+            emittedByteCount = surviving.utf8.count
             let (rText, cText) = enableThinking ? tracker.process(surviving) : ("", surviving)
             if !rText.isEmpty || !cText.isEmpty {
                 cont.yield(sseChunk(
@@ -4548,14 +4544,14 @@ func handleChatStreaming(
                 if let (trimmedFull, _) = stopHit {
                     // The stop completed. Everything the client is owed is the part of
                     // fullText before it, minus what has already gone out.
-                    survivingText = String(trimmedFull.dropFirst(min(emittedTextCount, trimmedFull.count)))
+                    survivingText = String(decoding: trimmedFull.utf8.dropFirst(emittedByteCount), as: UTF8.self)
                 } else {
                     let candidate = heldStopTail + text
                     let holdLength = pendingStopPrefixLength(candidate, stopSequences: stopSequences)
                     survivingText = String(candidate.dropLast(holdLength))
                     heldStopTail = String(candidate.suffix(holdLength))
                 }
-                emittedTextCount += survivingText.count
+                emittedByteCount += survivingText.utf8.count
 
                 // ── Route text through thinking state machine ──
                 let (reasoningText, contentText) = enableThinking
@@ -4600,7 +4596,7 @@ func handleChatStreaming(
                 // stitch with pre-tool text into a spurious stop-sequence match.
                 flushPendingText()
                 fullText = ""
-                emittedTextCount = 0
+                emittedByteCount = 0
                 unscannedStopChars = 0
                 hasToolCalls = true
                 let argsJson = serializeToolCallArgs(tc.function.arguments)
@@ -5055,9 +5051,8 @@ func handleTextStreaming(
         var fullText = ""
         var stopped = false
         var firstToken = true
-        // Characters already sent, and the tail withheld because it could still open
-        // a stop sequence (#133). Local to this loop; the chat path has its own pair.
-        var emittedTextCount = 0
+        // As in chat, UTF-8 offsets stay valid when a grapheme spans chunks.
+        var emittedByteCount = 0
         var heldStopTail = ""
         let stopWindow = stopScanWindow(stopSequences)
         // Unconditional cleanup: cancels the heartbeat and returns the generation
@@ -5096,17 +5091,12 @@ func handleTextStreaming(
                 if completionTokenCount % 8 == 0 {
                     try? await Task.sleep(for: .microseconds(50))
                 }
-                // Same treatment as the chat path (#126, #133): a stop sequence spanning
-                // two chunks shows no match on the first, and emitting that chunk hands
-                // the client the very text it asked to be cut. Withhold the ambiguous
-                // tail, and track characters actually released rather than deriving a
-                // position from chunk boundaries — that arithmetic was wrong in both
-                // directions on the chat path before it was replaced.
+                // Keep ambiguous stop prefixes out of the stream (#126, #133).
+                // On a match, release only the unsent bytes before the stop.
                 if let (trimmedText, _) = checkStopSequences(
                     fullText, stopSequences: stopSequences, lookback: stopWindow + text.count
                 ) {
-                    let remainder = String(
-                        trimmedText.dropFirst(min(emittedTextCount, trimmedText.count)))
+                    let remainder = String(decoding: trimmedText.utf8.dropFirst(emittedByteCount), as: UTF8.self)
                     if !remainder.isEmpty {
                         cont.yield(sseTextChunk(modelId: modelId, text: remainder, finishReason: nil, id: streamId, created: streamCreated))
                     }
@@ -5129,7 +5119,7 @@ func handleTextStreaming(
                     let releasable = String(candidate.dropLast(holdLength))
                     heldStopTail = String(candidate.suffix(holdLength))
                     if !releasable.isEmpty {
-                        emittedTextCount += releasable.count
+                        emittedByteCount += releasable.utf8.count
                         cont.yield(sseTextChunk(modelId: modelId, text: releasable, finishReason: nil, id: streamId, created: streamCreated))
                     }
                 }

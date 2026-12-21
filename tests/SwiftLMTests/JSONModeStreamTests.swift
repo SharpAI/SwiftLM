@@ -169,7 +169,23 @@ final class JSONModeStreamTests: XCTestCase {
         XCTAssertEqual(deltas, ["{\"ok\": true}"])
     }
 
+    func testStopAfterSplitGraphemePreservesCombiningMark() async throws {
+        let result = try await runStream(
+            for: chunks(["Cafe", "\u{301}!<END>ignored"]),
+            jsonMode: false, stopSequences: ["<END>"])
+        XCTAssertEqual(result.contentDeltas.joined(), "Cafe\u{301}!")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
+
     // MARK: Stop sequences while buffering JSON mode
+
+    func testStopAfterJSONFlushPreservesCombiningMark() async throws {
+        // Flush the second object with a multibyte prefix before the accent arrives.
+        let pieces = ["{}", "{\"city\":", "\"東京 Cafe", "\u{301}\"}<END>ignored"]
+        let result = try await runStream(for: chunks(pieces), stopSequences: ["<END>"])
+        XCTAssertEqual(result.contentDeltas.joined(), "{\"city\":\"東京 Cafe\u{301}\"}")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
 
     /// A stop sequence arriving inside a short JSON-mode reply (before the 32-chunk flush
     /// threshold) must trim the response, report `finish_reason: "stop"` (even if the

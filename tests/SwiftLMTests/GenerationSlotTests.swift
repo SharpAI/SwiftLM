@@ -30,6 +30,7 @@ final class GenerationSlotTests: XCTestCase {
     // With no initial permit, even the first request queues forever.
     func testParallelRequiresAtLeastOneSlot() {
         XCTAssertThrowsError(try MLXServer.parse(["--model", "m", "--parallel", "0"]))
+        XCTAssertThrowsError(try MLXServer.parse(["--model", "m", "--parallel", "0", "--stream-experts"]))
         XCTAssertThrowsError(try MLXServer.parse(["--model", "m", "--parallel=-1"]))
     }
 

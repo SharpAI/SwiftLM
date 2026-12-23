@@ -84,6 +84,34 @@ final class RequestValidationTests: XCTestCase {
         XCTAssertEqual(payload["param"] as? String, "messages.0.role")
     }
 
+    func testObjectInsteadOfMessageContentNamesTheMessage() throws {
+        let error = try captureDecodingError {
+            try decodeChat(#"""
+                {"messages":[
+                    {"role":"system","content":"Answer briefly."},
+                    {"role":"user","content":{"type":"text","text":"Hello"}}
+                ]}
+                """#)
+        }
+        XCTAssertEqual(invalidRequestResponse(error).status, .badRequest)
+        let payload = try errorObject(invalidRequestJSON(error))
+        XCTAssertEqual(payload["type"] as? String, "invalid_request_error")
+        XCTAssertEqual(payload["param"] as? String, "messages.1.content")
+    }
+
+    func testMalformedPartNamesTheMissingFieldInsteadOfDroppingTheWholePrompt() throws {
+        let error = try captureDecodingError {
+            try decodeChat(#"""
+                {"messages":[{"role":"user","content":[
+                    {"type":"text","text":"Describe this image."},
+                    {"type":"image_url","image_url":{}}
+                ]}]}
+                """#)
+        }
+        let payload = try errorObject(invalidRequestJSON(error))
+        XCTAssertEqual(payload["param"] as? String, "messages.0.content.1.image_url.url")
+    }
+
     func testMalformedJSONHasNoParameter() throws {
         let error = try captureDecodingError { try decodeChat("{not json") }
         let payload = try errorObject(invalidRequestJSON(error))

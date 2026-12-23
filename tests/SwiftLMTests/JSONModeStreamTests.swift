@@ -177,6 +177,18 @@ final class JSONModeStreamTests: XCTestCase {
         XCTAssertEqual(result.finishReasons, ["stop"])
     }
 
+    func testStopAfterSplitGraphemeAndHeldPrefixWithThinking() async throws {
+        // The first accent extends a reasoning chunk. The second breaks a held
+        // <EN prefix, so the final "!" is still owed when the real stop arrives.
+        let pieces = ["<think>Cafe", "\u{301}</think>", "Cafe<EN", "\u{301}", "D>", "!<END>ignored"]
+        let result = try await runStream(
+            for: chunks(pieces), jsonMode: false, stopSequences: ["<END>"], enableThinking: true)
+        XCTAssertEqual(result.reasoningDeltas.joined(), "Cafe\u{301}")
+        XCTAssertEqual(result.contentDeltas.first, "Cafe")
+        XCTAssertEqual(result.contentDeltas.joined(), "Cafe<EN\u{301}D>!")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
+
     // MARK: Stop sequences while buffering JSON mode
 
     func testStopAfterJSONFlushPreservesCombiningMark() async throws {

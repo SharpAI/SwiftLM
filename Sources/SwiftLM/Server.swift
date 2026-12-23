@@ -4544,7 +4544,7 @@ func handleChatStreaming(
                 if let (trimmedFull, _) = stopHit {
                     // The stop completed. Everything the client is owed is the part of
                     // fullText before it, minus what has already gone out.
-                    survivingText = String(decoding: trimmedFull.utf8.dropFirst(emittedByteCount), as: UTF8.self)
+                    survivingText = unstreamedTextBeforeStop(trimmedFull, emittedByteCount: emittedByteCount)
                 } else {
                     let candidate = heldStopTail + text
                     let holdLength = pendingStopPrefixLength(candidate, stopSequences: stopSequences)
@@ -5096,7 +5096,7 @@ func handleTextStreaming(
                 if let (trimmedText, _) = checkStopSequences(
                     fullText, stopSequences: stopSequences, lookback: stopWindow + text.count
                 ) {
-                    let remainder = String(decoding: trimmedText.utf8.dropFirst(emittedByteCount), as: UTF8.self)
+                    let remainder = unstreamedTextBeforeStop(trimmedText, emittedByteCount: emittedByteCount)
                     if !remainder.isEmpty {
                         cont.yield(sseTextChunk(modelId: modelId, text: remainder, finishReason: nil, id: streamId, created: streamCreated))
                     }
@@ -5632,6 +5632,15 @@ struct ApiKeyMiddleware<Context: RequestContext>: RouterMiddleware {
 }
 
 // ── Stop Sequence Detection ──────────────────────────────────────────────────
+
+/// Both streaming handlers release whole scalars. A later chunk may extend a
+/// grapheme, but the emitted byte offset must still fall on a scalar boundary.
+private func unstreamedTextBeforeStop(_ trimmed: String, emittedByteCount: Int) -> String {
+    let tail = trimmed.utf8.dropFirst(emittedByteCount)
+    assert(tail.startIndex.samePosition(in: trimmed.unicodeScalars) != nil,
+           "Emitted UTF-8 prefix ended inside a Unicode scalar")
+    return String(decoding: tail, as: UTF8.self)
+}
 
 /// How many trailing characters of `text` must be withheld because they could still turn
 /// out to be the opening of a stop sequence.

@@ -6220,10 +6220,10 @@ struct ChatCompletionRequest: Decodable {
             let svc = try decoder.singleValueContainer()
             if let str = try? svc.decode(String.self) {
                 self = .string(str)
-            } else if let parts = try? svc.decode([ContentPart].self) {
-                self = .parts(parts)
             } else {
-                self = .string("")
+                // Propagate the failing part's coding path to the 400 response.
+                // Falling back to empty text also lost every valid sibling part.
+                self = .parts(try svc.decode([ContentPart].self))
             }
         }
     }

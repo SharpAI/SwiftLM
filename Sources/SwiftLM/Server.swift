@@ -4217,12 +4217,15 @@ func cleanJSONModeResponse(_ text: String) -> String {
 /// The index just after the `}` that closes the JSON object starting at `start`, ignoring
 /// braces inside string literals. Returns `nil` when the object never closes.
 func jsonObjectEnd(in text: String, from start: String.Index) -> String.Index? {
+    // JSON delimiters are individual scalars. A leading combining mark in
+    // a string can form one Swift Character with its opening quote.
+    let scalars = text.unicodeScalars
     var depth = 0
     var inString = false
     var escaped = false
     var i = start
-    while i < text.endIndex {
-        let ch = text[i]
+    while i < scalars.endIndex {
+        let ch = scalars[i]
         if inString {
             if escaped {
                 escaped = false
@@ -4237,11 +4240,11 @@ func jsonObjectEnd(in text: String, from start: String.Index) -> String.Index? {
             case "{": depth += 1
             case "}":
                 depth -= 1
-                if depth == 0 { return text.index(after: i) }
+                if depth == 0 { return scalars.index(after: i) }
             default: break
             }
         }
-        i = text.index(after: i)
+        i = scalars.index(after: i)
     }
     return nil
 }

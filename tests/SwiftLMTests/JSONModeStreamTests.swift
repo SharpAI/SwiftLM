@@ -132,6 +132,14 @@ final class JSONModeStreamTests: XCTestCase {
         try await runStream(for: events, jsonMode: jsonMode).contentDeltas
     }
 
+    func testLeadingMarkInsideStringDoesNotSplitTheObject() async throws {
+        // The combining acute accent joins the opening quote into one Swift
+        // Character. The adjacent braces are both part of the string value.
+        let pieces = ["{\"mark\":\"", "\u{301}}{", "keep\",\"ok\":true}"]
+        let deltas = try await contentDeltas(for: chunks(pieces))
+        XCTAssertEqual(deltas.joined(), pieces.joined())
+    }
+
     /// The bug itself: a reply shorter than the flush threshold, delivered as one chunk,
     /// never reached the client.
     func testReplyShorterThanTheFlushThresholdIsSentWhenTheStreamEnds() async throws {

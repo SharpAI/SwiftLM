@@ -112,6 +112,34 @@ final class RequestValidationTests: XCTestCase {
         XCTAssertEqual(payload["param"] as? String, "messages.0.content.1.image_url.url")
     }
 
+    func testMissingOrNullPartPayloadNamesTheDeclaredField() throws {
+        for type in ["text", "image_url", "input_audio"] {
+            for part in [#"{"type":"\#(type)"}"#, #"{"type":"\#(type)","\#(type)":null}"#] {
+                let error = try captureDecodingError {
+                    try decodeChat(#"""
+                        {"messages":[{"role":"user","content":[
+                            {"type":"text","text":"Describe this."},
+                            \#(part)
+                        ]}]}
+                        """#)
+                }
+                let payload = try errorObject(invalidRequestJSON(error))
+                XCTAssertEqual(payload["param"] as? String, "messages.0.content.1.\(type)", part)
+            }
+        }
+    }
+
+    func testMultipartContentRequiresOnlyTheDeclaredPayload() throws {
+        let request = try decodeChat(#"""
+            {"messages":[{"role":"user","content":[
+                {"type":"text","text":"Describe this.","image_url":null},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},
+                {"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}
+            ]}]}
+            """#)
+        XCTAssertEqual(request.messages.first?.textContent, "Describe this.")
+    }
+
     func testMalformedJSONHasNoParameter() throws {
         let error = try captureDecodingError { try decodeChat("{not json") }
         let payload = try errorObject(invalidRequestJSON(error))

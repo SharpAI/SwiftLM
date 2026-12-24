@@ -6239,6 +6239,24 @@ struct ChatCompletionRequest: Decodable {
             case imageUrl = "image_url"
             case inputAudio = "input_audio"
         }
+
+        init(from decoder: Swift.Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            let kind = try fields.decode(String.self, forKey: .type)
+
+            // A missing payload for the declared type would silently drop this part.
+            func payload<T: Decodable>(_ key: CodingKeys) throws -> T? {
+                if key.rawValue == kind {
+                    return try fields.decode(T.self, forKey: key)
+                }
+                return try fields.decodeIfPresent(T.self, forKey: key)
+            }
+
+            type = kind
+            text = try payload(.text)
+            imageUrl = try payload(.imageUrl)
+            inputAudio = try payload(.inputAudio)
+        }
     }
 
     struct ImageUrlContent: Decodable {

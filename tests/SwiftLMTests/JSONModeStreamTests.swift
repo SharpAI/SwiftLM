@@ -169,6 +169,21 @@ final class JSONModeStreamTests: XCTestCase {
         XCTAssertEqual(deltas, ["{\"ok\": true}"])
     }
 
+    func testStopSplitInsideItsLastGraphemeWithholdsTheWholePrefix() async throws {
+        let result = try await runStream(
+            for: chunks(["answer<👨", "\u{200D}👩", "\u{200D}👧ignored"]),
+            jsonMode: false, stopSequences: ["<👨‍👩‍👧"])
+        XCTAssertEqual(result.contentDeltas.joined(), "answer")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
+
+    func testSplitAccentMatchesPrecomposedStop() async throws {
+        let result = try await runStream(
+            for: chunks(["Cafe", "\u{301}ignored"]), jsonMode: false, stopSequences: ["é"])
+        XCTAssertEqual(result.contentDeltas.joined(), "Caf")
+        XCTAssertEqual(result.finishReasons, ["stop"])
+    }
+
     func testStopAfterSplitGraphemePreservesCombiningMark() async throws {
         let result = try await runStream(
             for: chunks(["Cafe", "\u{301}!<END>ignored"]),

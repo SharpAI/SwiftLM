@@ -5654,19 +5654,36 @@ private func unstreamedTextBeforeStop(_ trimmed: String, emittedByteCount: Int) 
 ///
 /// Returns 0 when nothing is ambiguous, so the common case emits immediately.
 func pendingStopPrefixLength(_ text: String, stopSequences: [String]) -> Int {
+    guard !stopSequences.isEmpty else { return 0 }
+    let available = text.count
     var longest = 0
     for stop in stopSequences where !stop.isEmpty {
-        // Only *proper* prefixes matter: a complete match is the stop check's job.
-        let maxLength = min(text.count, stop.count - 1)
-        guard maxLength > 0 else { continue }
-        for length in stride(from: maxLength, through: 1, by: -1) where length > longest {
-            if text.hasSuffix(String(stop.prefix(length))) {
+        let count = stop.count
+        // A stop can span chunks even when it is one Character, e.g. CR + LF.
+        // Single-byte characters cannot split, so skip the full length as usual.
+        let canSplit = stop.utf8.count > count
+        let limit = min(available, canSplit ? count : count - 1)
+        for length in stride(from: limit, to: longest, by: -1) {
+            let prefix = stop.prefix(length)
+            if (length < count && text.hasSuffix(prefix)) ||
+                (canSplit && endsInsideStopCharacter(text, prefix: prefix)) {
                 longest = length
                 break
             }
         }
     }
     return longest
+}
+
+private func endsInsideStopCharacter(_ text: String, prefix: Substring) -> Bool {
+    guard let last = text.last, let target = prefix.last, last != target,
+          text.dropLast().hasSuffix(prefix.dropLast()) else { return false }
+    if target.isASCII { return last == "\r" && target == "\r\n" }
+    // Use canonical decomposition so a split "e" + accent also matches a precomposed stop.
+    let expected = String(target).decomposedStringWithCanonicalMapping
+    guard expected.unicodeScalars.count > 1 else { return false }
+    let received = last.isASCII ? String(last) : String(last).decomposedStringWithCanonicalMapping
+    return expected.unicodeScalars.starts(with: received.unicodeScalars)
 }
 
 /// The context `generateMTP` should run against, and whether MTP applies at all.

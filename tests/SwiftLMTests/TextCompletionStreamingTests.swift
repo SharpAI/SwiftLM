@@ -201,6 +201,20 @@ final class TextCompletionStreamingTests: XCTestCase {
         XCTAssertEqual(usage["total_tokens"] as? Int, 10)
     }
 
+    func testSplitCRLFStopDoesNotSendTheCarriageReturn() async throws {
+        let (raw, _) = try await runTextStream(
+            events: [
+                .chunk("one\r", tokenId: 1),
+                .chunk("two\r", tokenId: 2),
+                .chunk("\nignored", tokenId: 3),
+            ],
+            stop: ["\r\n"]
+        )
+        let choices = try parseDataFrames(raw).compactMap { ($0["choices"] as? [[String: Any]])?.first }
+        XCTAssertEqual(choices.compactMap { $0["text"] as? String }.joined(), "one\rtwo")
+        XCTAssertEqual(choices.compactMap { $0["finish_reason"] as? String }, ["stop"])
+    }
+
     func testStopAfterSplitCRLFPreservesTextBeforeStop() async throws {
         let (raw, _) = try await runTextStream(
             events: [

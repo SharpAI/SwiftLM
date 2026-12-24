@@ -1101,7 +1101,9 @@ struct MLXServer: AsyncParsableCommand {
         let isAudio = self.audio && !textOnlyModel
         phase = .mainModelLoad
         if isVision && isAudio {
+            // Flush: stdout is block-buffered on a pipe, and a slow load would hide this line if the process is killed.
             print("[SwiftLM] Loading Omni-Language Model (Text + Vision + Audio)...")
+            fflush(stdout)
             container = try await OmniModelFactory.shared.loadContainer(
                 from: downloader,
                 using: TransformersTokenizerLoader(modelId: resolvedModelId),
@@ -1111,6 +1113,7 @@ struct MLXServer: AsyncParsableCommand {
             }
         } else if isVision {
             print("[SwiftLM] Loading VLM (vision-language model)...")
+            fflush(stdout)
             do {
                 container = try await VLMModelFactory.shared.loadContainer(
                     from: downloader,
@@ -1137,6 +1140,7 @@ struct MLXServer: AsyncParsableCommand {
             }
         } else if isAudio {
             print("[SwiftLM] Loading ALM (audio-language model)...")
+            fflush(stdout)
             // Use OmniModelFactory (VLM-backed) so Gemma4's audio tower is loaded
             // and the native prepareForMultimodal path extracts real mel features.
             container = try await OmniModelFactory.shared.loadContainer(
@@ -1148,6 +1152,7 @@ struct MLXServer: AsyncParsableCommand {
             }
         } else {
             print("[SwiftLM] Loading LLM (large language model)...")
+            fflush(stdout)
             container = try await LLMModelFactory.shared.loadContainer(
                 from: downloader,
                 using: TransformersTokenizerLoader(modelId: resolvedModelId),

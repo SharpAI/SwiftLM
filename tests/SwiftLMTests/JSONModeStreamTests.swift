@@ -170,6 +170,14 @@ final class JSONModeStreamTests: XCTestCase {
         XCTAssertEqual(deltas.joined(), "{\"answer\": 2}")
     }
 
+    func testPrependScalarBeforeClosingQuoteInStreamedPrefix() async throws {
+        // U+0600 joins the closing quote into one Character across chunks.
+        let answer = "{\"answer\":2}"
+        let pieces = ["{\"note\":\"abc\u{600}", "\"}\n", answer]
+        let deltas = try await contentDeltas(for: chunks(pieces))
+        XCTAssertEqual(deltas.joined(), answer)
+    }
+
     func testOutsideJSONModeTheChunkIsForwardedAsIs() async throws {
         let deltas = try await contentDeltas(
             for: [.chunk("{\"ok\": true}", tokenId: 1), info(stopReason: .stop, tokens: 5)],

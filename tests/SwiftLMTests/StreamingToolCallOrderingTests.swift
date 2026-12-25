@@ -106,6 +106,50 @@ final class StreamingToolCallOrderingTests: XCTestCase {
         XCTAssertEqual(finishReason, "tool_calls")
     }
 
+    func testNonStreamingStopCannotSpanAToolCall() async throws {
+        let stream = makeStream([
+            .chunk("Checking <", tokenId: 0),
+            .toolCall(weatherCall()),
+            .chunk("|im_end|>", tokenId: 1),
+            .chunk(" done", tokenId: 2),
+            .info(completionInfo(tokens: 17, stopReason: .length)),
+        ])
+        let slot = await acquiredSlot()
+        let response = try await handleChatNonStreaming(
+            stream: stream, modelId: "test-model", stopSequences: ["<|im_end|>"],
+            promptTokenCount: 4, tokenEcho: false, slot: slot, stats: ServerStats(),
+            genStart: Date(), prefillStart: Date())
+        let body = try await collectJSON(from: response)
+        let choice = try XCTUnwrap((body["choices"] as? [[String: Any]])?.first)
+        let message = try XCTUnwrap(choice["message"] as? [String: Any])
+        XCTAssertEqual(message["content"] as? String, "Checking <|im_end|> done")
+        XCTAssertEqual(choice["finish_reason"] as? String, "length")
+        XCTAssertEqual((body["usage"] as? [String: Any])?["completion_tokens"] as? Int, 17)
+    }
+
+    func testNonStreamingRealStopAfterToolCallsStillTrims() async throws {
+        let stream = makeStream([
+            .chunk("first EN", tokenId: 0),
+            .toolCall(weatherCall()),
+            .chunk("D second ", tokenId: 1),
+            .toolCall(weatherCall()),
+            .chunk("last E", tokenId: 2),
+            .chunk("ND ignored", tokenId: 3),
+            .info(completionInfo(stopReason: .length)),
+        ])
+        let slot = await acquiredSlot()
+        let response = try await handleChatNonStreaming(
+            stream: stream, modelId: "test-model", stopSequences: ["END"],
+            promptTokenCount: 4, tokenEcho: false, slot: slot, stats: ServerStats(),
+            genStart: Date(), prefillStart: Date())
+        let body = try await collectJSON(from: response)
+        let choice = try XCTUnwrap((body["choices"] as? [[String: Any]])?.first)
+        let message = try XCTUnwrap(choice["message"] as? [String: Any])
+        XCTAssertEqual(message["content"] as? String, "first END second last ")
+        XCTAssertEqual((message["tool_calls"] as? [[String: Any]])?.count, 2)
+        XCTAssertEqual(choice["finish_reason"] as? String, "tool_calls")
+    }
+
     func testRealStopSequenceAfterToolCallStillStopsAndTrimsRemainder() async throws {
         let stream = makeStream([
             .chunk("Checking <", tokenId: 0),

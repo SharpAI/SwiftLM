@@ -77,6 +77,13 @@ final class JSONModeNonStreamingTests: XCTestCase {
         XCTAssertEqual(result.content, object)
     }
 
+    func testCombiningMarkInDroppedJSONPrefix() async throws {
+        let prefix = "{\"mark\":\"\u{301}\"}"
+        let answer = "{\"answer\":2}"
+        let result = try await respond(text: prefix + "\n" + answer)
+        XCTAssertEqual(result.content, answer)
+    }
+
     /// Valid JSON containing markdown fences inside string values must never be mutated.
     func testRawJSONWithEmbeddedMarkdownCodeFenceIsPreserved() async throws {
         let swiftFence = #"{"language":"swift","snippet":"```swift\nlet x = 1\n```"}"#

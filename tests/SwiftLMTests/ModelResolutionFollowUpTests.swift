@@ -52,6 +52,25 @@ final class ModelResolutionFollowUpTests: XCTestCase {
             "abc")
     }
 
+    func testEmptyUnnumberedWeightsDoNotShadowCompleteSnapshot() throws {
+        try write("models/org/draft/config.json", bytes: 2)
+        try write("models/org/draft/weights.safetensors", bytes: 0)
+        try write("models--org--draft/snapshots/abc/config.json", bytes: 2)
+        try write("models--org--draft/snapshots/abc/weights.safetensors", bytes: 2000)
+        XCTAssertEqual(
+            resolveModelDirectory(modelId: "org/draft", searchRoots: [root])?.lastPathComponent,
+            "abc")
+    }
+
+    func testUnnumberedWeightsWithDanglingLinkAreNotMeasured() throws {
+        try write("m/weights.00.safetensors", bytes: 1000)
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("m/weights.01.safetensors"),
+            withDestinationURL: root.appendingPathComponent("gone"))
+        XCTAssertEqual(
+            ModelProfiler.measureWeightFiles(directory: root.appendingPathComponent("m")), 0)
+    }
+
     private func index(_ files: [String], in directory: String) throws {
         let map = Dictionary(uniqueKeysWithValues: files.enumerated().map { ("w\($0.offset)", $0.element) })
         let url = root.appendingPathComponent("\(directory)/model.safetensors.index.json")

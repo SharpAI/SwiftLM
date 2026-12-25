@@ -99,19 +99,20 @@ func localWeightState(in directory: URL) -> LocalWeights {
     // `stem-00002-of-00004.safetensors`: every shard 1...4 must be there.
     var groups = [String: (count: Int, have: Set<Int>)]()
     for name in chosen {
+        // The loader also reads unnumbered files in the selected set. An empty file
+        // or dangling link makes the copy unusable regardless of its naming scheme.
+        guard isPresentFile(name, in: directory) else { return .incomplete }
         guard let (stem, i, n) = shardNumber(name) else { continue }
         let key = "\(stem)/\(n)"
         var group = groups[key] ?? (n, [])
-        if isPresentFile(name, in: directory) { group.have.insert(i) }
+        group.have.insert(i)
         groups[key] = group
     }
     if !groups.isEmpty {
         let whole = groups.values.allSatisfy { $0.count > 0 && $0.have == Set(1 ... $0.count) }
         return whole ? .complete : .incomplete
     }
-    if chosen == ["model.safetensors"] {
-        return isPresentFile("model.safetensors", in: directory) ? .complete : .incomplete
-    }
+    if chosen == ["model.safetensors"] { return .complete }
     // Some indexed files here and others not: a partial copy, whatever their names.
     if indexed.contains(where: { isPresentFile($0, in: directory) }),
         !indexed.allSatisfy({ isPresentFile($0, in: directory) })

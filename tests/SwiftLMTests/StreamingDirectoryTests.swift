@@ -106,6 +106,17 @@ final class StreamingDirectoryTests: XCTestCase {
         XCTAssertEqual(localWeightState(in: dir), .unverified)
     }
 
+    func testEmptyUnnumberedWeightIsIncomplete() throws {
+        try write("weights.safetensors", "")
+        XCTAssertEqual(localWeightState(in: dir), .incomplete)
+    }
+
+    func testEmptyCompanionToCompleteShardsIsIncomplete() throws {
+        try shards([1, 2], of: 2)
+        try write("model-vision.safetensors", "")
+        XCTAssertEqual(localWeightState(in: dir), .incomplete)
+    }
+
     func testDanglingSymlinkIsMissing() throws {
         try FileManager.default.createSymbolicLink(
             at: dir.appendingPathComponent("model.safetensors"),

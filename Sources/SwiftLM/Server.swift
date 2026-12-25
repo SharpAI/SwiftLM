@@ -3992,6 +3992,9 @@ struct ThinkingStateTracker {
         return prompt[lastOpen.upperBound...].allSatisfy { $0.isWhitespace }
     }
 
+    /// JSON cleanup can discard leading text before the first chunk reaches us.
+    mutating func skipPrefix() { atStart = false }
+
     /// Feed the next text fragment. Returns (reasoningContent, responseContent)
     /// where either value may be empty but never both non-empty simultaneously.
     mutating func process(_ text: String) -> (reasoning: String, content: String) {
@@ -4437,7 +4440,13 @@ func handleChatStreaming(
             guard jsonBuffering else { return }
             jsonBuffering = false
             let bufferedRaw = jsonBuffer
-            let cleaned = jsonModeFlushText(bufferedRaw, trimTrailingWhitespace: !holdStopTail)
+            var cleaned = jsonModeFlushText(bufferedRaw, trimTrailingWhitespace: !holdStopTail)
+            // Terminal trimming can otherwise turn a complete bare marker into "thought".
+            if enableThinking, bufferedRaw.hasPrefix(ThinkingStateTracker.thoughtPrefix),
+               !cleaned.hasPrefix(ThinkingStateTracker.thoughtPrefix) {
+                cleaned = bufferedRaw
+            }
+            if bufferedRaw.first != cleaned.first { tracker.skipPrefix() }
             jsonBuffer = ""
             fullText = cleaned
             var surviving = cleaned

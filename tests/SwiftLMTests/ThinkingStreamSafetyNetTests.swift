@@ -145,6 +145,50 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(result.content, "answer")
     }
 
+    func testJSONWhitespaceDoesNotTurnLiteralThoughtIntoAMarker() async throws {
+        let result = try await streamDeltas(
+            for: [.chunk(" thought\nliteral</think>{\"ok\":true}", tokenId: 1)],
+            thinkingPreOpened: true,
+            jsonMode: true
+        )
+        XCTAssertEqual(result.reasoning, "thought\nliteral")
+        XCTAssertEqual(result.content, "{\"ok\":true}")
+    }
+
+    func testJSONWhitespaceOnlyFlushDoesNotResetThoughtAnchor() async throws {
+        let spaces = (1...32).map { Generation.chunk(" ", tokenId: $0) }
+        let result = try await streamDeltas(
+            for: spaces + [.chunk("th", tokenId: 33), .chunk("ought\nliteral", tokenId: 34)],
+            jsonMode: true
+        )
+        XCTAssertEqual(result.reasoning, "")
+        XCTAssertEqual(result.content, "thought\nliteral")
+    }
+
+    func testJSONStopHoldKeepsBareMarkerAtOffsetZero() async throws {
+        let empty = (1...31).map { Generation.chunk("", tokenId: $0) }
+        let result = try await streamDeltas(
+            for: empty + [.chunk("thought\n", tokenId: 32), .chunk("plan</think>ok", tokenId: 33)],
+            stopSequences: ["thought\nEND"],
+            jsonMode: true
+        )
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "ok")
+    }
+
+    func testBareMarkerBeforeToolCallInJSONMode() async throws {
+        let result = try await streamDeltas(
+            for: [
+                .chunk("thought\n", tokenId: 1),
+                .toolCall(.init(function: .init(name: "echo", arguments: [:]))),
+                .chunk("plan<channel|>{\"ok\":true}", tokenId: 2),
+            ],
+            jsonMode: true
+        )
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "{\"ok\":true}")
+    }
+
     func testIncompleteAndMidReplyThoughtMarkersStayLiteral() async throws {
         let partial = try await streamDeltas(for: [.chunk("thought", tokenId: 1)])
         XCTAssertEqual(partial.content, "thought")

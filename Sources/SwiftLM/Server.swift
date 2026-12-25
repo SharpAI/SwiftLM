@@ -4730,7 +4730,8 @@ func handleChatNonStreaming(
     prefillStart: Date,
     onPrefillDone: (() async -> Void)? = nil
 ) async throws -> Response {
-    var fullText = ""
+    var textBeforeTools = ""
+    var segment = ""
     var completionTokenCount = 0
     var collectedToolCalls: [ToolCallResponse] = []
     var tcIndex = 0
@@ -4740,14 +4741,14 @@ func handleChatNonStreaming(
     generationLoop: for await generation in stream {
         switch generation {
         case .chunk(let text, _):
-            fullText += text
+            segment += text
             completionTokenCount += 1
             // End generation at the first stop sequence, as the streaming path does. The
             // text is trimmed below either way; continuing only spends compute and bills
             // the client for tokens that are discarded. `.info` never arrives on this
             // exit, so the count stays the chunk count.
             if !stopSequences.isEmpty,
-               checkStopSequences(fullText, stopSequences: stopSequences, lookback: stopWindow + text.count) != nil
+               checkStopSequences(segment, stopSequences: stopSequences, lookback: stopWindow + text.count) != nil
             {
                 break generationLoop
             }
@@ -4772,6 +4773,10 @@ func handleChatNonStreaming(
             // See the matching comment in `handleChatStreaming`: ruled out by `tool_choice`.
             print("[SwiftLM] Dropped tool call: tool=\(tc.function.name) is not allowed by tool_choice")
         case .toolCall(let tc):
+            // As in handleChatStreaming, a stop sequence cannot span an emitted tool call.
+            // Keep the text for the response, but start a fresh stop scan after the call.
+            textBeforeTools += segment
+            segment = ""
             let argsJson = serializeToolCallArgs(tc.function.arguments)
             collectedToolCalls.append(ToolCallResponse(
                 id: "call_\(UUID().uuidString.prefix(8))",
@@ -4802,7 +4807,7 @@ func handleChatNonStreaming(
     await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
     slot.release()
 
-    // ── Apply stop sequences to final text ──
+    // ── Apply stop sequences to the final segment ──
     var finishReason: String
     switch generationStopReason {
     case .length:
@@ -4810,10 +4815,11 @@ func handleChatNonStreaming(
     default:
         finishReason = "stop"
     }
-    if let (trimmedText, _) = checkStopSequences(fullText, stopSequences: stopSequences) {
-        fullText = trimmedText
+    if let (trimmedText, _) = checkStopSequences(segment, stopSequences: stopSequences) {
+        segment = trimmedText
         finishReason = "stop"
     }
+    let fullText = textBeforeTools + segment
 
     // ── Thinking: extract <think>…</think> into reasoning_content ──
     var reasoningContent: String? = nil

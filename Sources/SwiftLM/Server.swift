@@ -3948,6 +3948,8 @@ struct ThinkingStateTracker {
     enum Phase { case thinking, responding }
     private(set) var phase: Phase = .responding
     private var buffer = ""  // accumulates chars looking for tag boundaries
+    private var atStart = true
+    static let thoughtPrefix = "thought\n"
 
     /// Opening/closing tag spellings, longest-first so `<thinking>` is preferred
     /// over the `<think>` prefix when both could match.
@@ -3990,10 +3992,26 @@ struct ThinkingStateTracker {
         return prompt[lastOpen.upperBound...].allSatisfy { $0.isWhitespace }
     }
 
+    /// JSON cleanup can discard leading text before the first chunk reaches us.
+    mutating func skipPrefix() { atStart = false }
+
     /// Feed the next text fragment. Returns (reasoningContent, responseContent)
     /// where either value may be empty but never both non-empty simultaneously.
     mutating func process(_ text: String) -> (reasoning: String, content: String) {
         buffer += text
+
+        // Gemma can emit a bare thought marker. Unlike openTags it only
+        // counts at the very start, even if it spans several chunks.
+        if atStart && !buffer.isEmpty {
+            if buffer.hasPrefix(Self.thoughtPrefix) {
+                buffer.removeFirst(Self.thoughtPrefix.count)
+                phase = .thinking
+            } else if Self.thoughtPrefix.hasPrefix(buffer) {
+                return ("", "")
+            }
+            atStart = false
+        }
+
         var reasoning = ""
         var content = ""
 
@@ -4057,6 +4075,7 @@ struct ThinkingStateTracker {
     /// (such as `<|channel>thought` at end of stream), consume it rather than emitting
     /// the raw control marker as ordinary text.
     mutating func flush() -> (reasoning: String, content: String) {
+        atStart = false  // A tool call can flush the tracker before more text arrives.
         defer { buffer = "" }
         guard !buffer.isEmpty else { return ("", "") }
         switch phase {
@@ -4421,7 +4440,13 @@ func handleChatStreaming(
             guard jsonBuffering else { return }
             jsonBuffering = false
             let bufferedRaw = jsonBuffer
-            let cleaned = jsonModeFlushText(bufferedRaw, trimTrailingWhitespace: !holdStopTail)
+            var cleaned = jsonModeFlushText(bufferedRaw, trimTrailingWhitespace: !holdStopTail)
+            // Terminal trimming can otherwise turn a complete bare marker into "thought".
+            if enableThinking, bufferedRaw.hasPrefix(ThinkingStateTracker.thoughtPrefix),
+               !cleaned.hasPrefix(ThinkingStateTracker.thoughtPrefix) {
+                cleaned = bufferedRaw
+            }
+            if bufferedRaw.first != cleaned.first { tracker.skipPrefix() }
             jsonBuffer = ""
             fullText = cleaned
             var surviving = cleaned
@@ -4886,7 +4911,7 @@ func handleChatNonStreaming(
 func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (String?, String) {
     // Prefix-only Gemma-style `thought\n` sits at `startIndex`, so when anchored it
     // always precedes any `<...>` tag that might appear later in the reply.
-    let startTag = text.range(of: "thought\n", options: .anchored)
+    let startTag = text.range(of: ThinkingStateTracker.thoughtPrefix, options: .anchored)
         ?? ThinkingStateTracker.firstRange(in: text, of: ThinkingStateTracker.openTags)
 
     // Template pre-opened the block. Only a tag at the very start means the model

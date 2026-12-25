@@ -121,6 +121,87 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(result.content, "{\"expr\": \"a <")
     }
 
+    // A bare Gemma marker, unlike the full channel tag, is only special at offset zero.
+    func testLeadingThoughtMarkerAcrossChunks() async throws {
+        let result = try await streamDeltas(
+            for: [
+                .chunk("thou", tokenId: 1),
+                .chunk("ght", tokenId: 2),
+                .chunk("\n", tokenId: 3),
+                .chunk("plan<channel|>answer", tokenId: 4),
+            ],
+            stopSequences: ["\nEND"]
+        )
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "answer")
+    }
+
+    func testLeadingThoughtMarkerWithPreOpenedPrompt() async throws {
+        let result = try await streamDeltas(
+            for: [.chunk("thought\nplan<channel|>answer", tokenId: 1)],
+            thinkingPreOpened: true
+        )
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "answer")
+    }
+
+    func testJSONWhitespaceDoesNotTurnLiteralThoughtIntoAMarker() async throws {
+        let result = try await streamDeltas(
+            for: [.chunk(" thought\nliteral</think>{\"ok\":true}", tokenId: 1)],
+            thinkingPreOpened: true,
+            jsonMode: true
+        )
+        XCTAssertEqual(result.reasoning, "thought\nliteral")
+        XCTAssertEqual(result.content, "{\"ok\":true}")
+    }
+
+    func testJSONWhitespaceOnlyFlushDoesNotResetThoughtAnchor() async throws {
+        let spaces = (1...32).map { Generation.chunk(" ", tokenId: $0) }
+        let result = try await streamDeltas(
+            for: spaces + [.chunk("th", tokenId: 33), .chunk("ought\nliteral", tokenId: 34)],
+            jsonMode: true
+        )
+        XCTAssertEqual(result.reasoning, "")
+        XCTAssertEqual(result.content, "thought\nliteral")
+    }
+
+    func testJSONStopHoldKeepsBareMarkerAtOffsetZero() async throws {
+        let empty = (1...31).map { Generation.chunk("", tokenId: $0) }
+        let result = try await streamDeltas(
+            for: empty + [.chunk("thought\n", tokenId: 32), .chunk("plan</think>ok", tokenId: 33)],
+            stopSequences: ["thought\nEND"],
+            jsonMode: true
+        )
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "ok")
+    }
+
+    func testBareMarkerBeforeToolCallInJSONMode() async throws {
+        let result = try await streamDeltas(
+            for: [
+                .chunk("thought\n", tokenId: 1),
+                .toolCall(.init(function: .init(name: "echo", arguments: [:]))),
+                .chunk("plan<channel|>{\"ok\":true}", tokenId: 2),
+            ],
+            jsonMode: true
+        )
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "{\"ok\":true}")
+    }
+
+    func testIncompleteAndMidReplyThoughtMarkersStayLiteral() async throws {
+        let partial = try await streamDeltas(for: [.chunk("thought", tokenId: 1)])
+        XCTAssertEqual(partial.content, "thought")
+
+        let prose = try await streamDeltas(for: [
+            .chunk("th", tokenId: 1),
+            .chunk("e next ", tokenId: 2),
+            .chunk("thought\ncontinues", tokenId: 3),
+        ])
+        XCTAssertEqual(prose.reasoning, "")
+        XCTAssertEqual(prose.content, "the next thought\ncontinues")
+    }
+
     // MARK: - Split prefix-of-longer-tag handling (Gemma 4 `<|channel>thought` + `\n`)
 
     /// Gemma 4 tokenizes `<|channel>thought\n` across chunk boundaries (`<|channel>`,

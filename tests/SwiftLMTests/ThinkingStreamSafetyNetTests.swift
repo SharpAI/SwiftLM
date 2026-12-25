@@ -121,6 +121,43 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(result.content, "{\"expr\": \"a <")
     }
 
+    // A bare Gemma marker, unlike the full channel tag, is only special at offset zero.
+    func testLeadingThoughtMarkerAcrossChunks() async throws {
+        let result = try await streamDeltas(
+            for: [
+                .chunk("thou", tokenId: 1),
+                .chunk("ght", tokenId: 2),
+                .chunk("\n", tokenId: 3),
+                .chunk("plan<channel|>answer", tokenId: 4),
+            ],
+            stopSequences: ["\nEND"]
+        )
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "answer")
+    }
+
+    func testLeadingThoughtMarkerWithPreOpenedPrompt() async throws {
+        let result = try await streamDeltas(
+            for: [.chunk("thought\nplan<channel|>answer", tokenId: 1)],
+            thinkingPreOpened: true
+        )
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "answer")
+    }
+
+    func testIncompleteAndMidReplyThoughtMarkersStayLiteral() async throws {
+        let partial = try await streamDeltas(for: [.chunk("thought", tokenId: 1)])
+        XCTAssertEqual(partial.content, "thought")
+
+        let prose = try await streamDeltas(for: [
+            .chunk("th", tokenId: 1),
+            .chunk("e next ", tokenId: 2),
+            .chunk("thought\ncontinues", tokenId: 3),
+        ])
+        XCTAssertEqual(prose.reasoning, "")
+        XCTAssertEqual(prose.content, "the next thought\ncontinues")
+    }
+
     // MARK: - Split prefix-of-longer-tag handling (Gemma 4 `<|channel>thought` + `\n`)
 
     /// Gemma 4 tokenizes `<|channel>thought\n` across chunk boundaries (`<|channel>`,

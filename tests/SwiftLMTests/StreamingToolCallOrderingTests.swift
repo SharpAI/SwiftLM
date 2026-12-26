@@ -55,14 +55,59 @@ final class StreamingToolCallOrderingTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: sink.data) as? [String: Any])
     }
 
-    private func weatherCall() -> ToolCall {
-        ToolCall(function: .init(name: "get_weather", arguments: ["city": "Tokyo"]))
+    private func weatherCall(id: String? = nil) -> ToolCall {
+        ToolCall(function: .init(name: "get_weather", arguments: ["city": "Tokyo"]), id: id)
     }
 
     private func completionInfo(tokens: Int = 5, stopReason: GenerateStopReason = .stop) -> GenerateCompletionInfo {
         GenerateCompletionInfo(
             promptTokenCount: 4, generationTokenCount: tokens,
             promptTime: 0, generationTime: 0, stopReason: stopReason)
+    }
+
+    // MARK: - Tool-call IDs are independent of the completion ID
+
+    func testStreamingPreservesToolCallIDAndFillsMissingID() async throws {
+        let stream = makeStream([
+            .toolCall(weatherCall(id: "AbC123Zx9")),
+            .toolCall(weatherCall()),
+            .info(completionInfo()),
+        ])
+        let slot = await acquiredSlot()
+        let response = handleChatStreaming(
+            startGeneration: { (stream, nil) }, modelId: "test-model",
+            stopSequences: [], includeUsage: false, promptTokenCount: 4,
+            tokenEcho: false, slot: slot, stats: ServerStats(),
+            genStart: Date(), prefillStart: Date(), emitPrefillProgress: false)
+        let events = try await collectSSEJSON(from: response)
+        let calls = events.compactMap { event -> [String: Any]? in
+            let choice = (event["choices"] as? [[String: Any]])?.first
+            let delta = choice?["delta"] as? [String: Any]
+            return (delta?["tool_calls"] as? [[String: Any]])?.first
+        }
+        XCTAssertEqual(calls.compactMap { $0["index"] as? Int }, [0, 1])
+        XCTAssertEqual(calls.first?["id"] as? String, "AbC123Zx9")
+        XCTAssertEqual((calls.last?["id"] as? String)?.hasPrefix("call_"), true)
+    }
+
+    func testNonStreamingPreservesToolCallIDAndFillsEmptyID() async throws {
+        let stream = makeStream([
+            .toolCall(weatherCall(id: "AbC123Zx9")),
+            .toolCall(weatherCall(id: "")),
+            .info(completionInfo()),
+        ])
+        let slot = await acquiredSlot()
+        let response = try await handleChatNonStreaming(
+            stream: stream, modelId: "test-model", stopSequences: [],
+            promptTokenCount: 4, tokenEcho: false, slot: slot, stats: ServerStats(),
+            genStart: Date(), prefillStart: Date())
+        let body = try await collectJSON(from: response)
+        let choice = try XCTUnwrap((body["choices"] as? [[String: Any]])?.first)
+        let message = try XCTUnwrap(choice["message"] as? [String: Any])
+        let calls = try XCTUnwrap(message["tool_calls"] as? [[String: Any]])
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.first?["id"] as? String, "AbC123Zx9")
+        XCTAssertEqual((calls.last?["id"] as? String)?.hasPrefix("call_"), true)
     }
 
     // MARK: - Pre-tool-call text must flush before tool_calls

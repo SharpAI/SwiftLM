@@ -6182,9 +6182,7 @@ struct ChatCompletionRequest: Decodable {
                 let urlStr = imageUrl.url
                 // Handle base64 data URIs: data:image/png;base64,...
                 if urlStr.hasPrefix("data:") {
-                    guard let commaIdx = urlStr.firstIndex(of: ",") else { return nil }
-                    let base64Str = String(urlStr[urlStr.index(after: commaIdx)...])
-                    guard let data = Data(base64Encoded: base64Str),
+                    guard let data = decodeBase64Media(urlStr),
                           let ciImage = CIImage(data: data) else { return nil }
                     return .ciImage(ciImage)
                 }
@@ -6207,15 +6205,7 @@ struct ChatCompletionRequest: Decodable {
             return parts.compactMap { part -> UserInput.Audio? in
                 guard part.type == "input_audio", let audio = part.inputAudio else { return nil }
                 
-                // Be tolerant of optional data URI prefixes like "data:audio/wav;base64,"
-                var base64Str = audio.data
-                if base64Str.hasPrefix("data:") {
-                    if let commaIdx = base64Str.firstIndex(of: ",") {
-                        base64Str = String(base64Str[base64Str.index(after: commaIdx)...])
-                    }
-                }
-                
-                if let data = Data(base64Encoded: base64Str, options: .ignoreUnknownCharacters) {
+                if let data = decodeBase64Media(audio.data, options: .ignoreUnknownCharacters) {
                     return .data(data, format: audio.format)
                 } else {
                     print("[Server] Fatal Base64 parse error for audio data!")

@@ -10,7 +10,6 @@
 //   SwiftLM --model mlx-community/Qwen2.5-3B-Instruct-4bit --port 5413
 
 import ArgumentParser
-import CoreImage
 import DFlash
 import Foundation
 import HTTPTypes
@@ -6179,23 +6178,7 @@ struct ChatCompletionRequest: Decodable {
             guard let content = content, case .parts(let parts) = content else { return [] }
             return parts.compactMap { part -> UserInput.Image? in
                 guard part.type == "image_url", let imageUrl = part.imageUrl else { return nil }
-                let urlStr = imageUrl.url
-                // Handle base64 data URIs: data:image/png;base64,...
-                if urlStr.hasPrefix("data:") {
-                    guard let data = decodeBase64Media(urlStr),
-                          let ciImage = CIImage(data: data) else { return nil }
-                    return .ciImage(ciImage)
-                }
-                // Handle HTTP/HTTPS URLs
-                if let url = URL(string: urlStr),
-                   (url.scheme == "http" || url.scheme == "https") {
-                    return .url(url)
-                }
-                // Handle file URLs
-                if let url = URL(string: urlStr) {
-                    return .url(url)
-                }
-                return nil
+                return decodeImageURL(imageUrl.url)
             }
         }
 

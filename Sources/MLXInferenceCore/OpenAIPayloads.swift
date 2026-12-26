@@ -7,6 +7,17 @@ import MLXVLM
 #endif
 import MLXLMCommon
 
+/// Decode a media payload, unescaping only the body of a data URI before Base64 decoding.
+package func decodeBase64Media(_ input: String, options: Data.Base64DecodingOptions = []) -> Data? {
+    guard input.hasPrefix("data:") else {
+        return Data(base64Encoded: input, options: options)
+    }
+    guard let comma = input.firstIndex(of: ",") else { return nil }
+    let payload = String(input[input.index(after: comma)...])
+    guard let base64 = payload.removingPercentEncoding else { return nil }
+    return Data(base64Encoded: base64, options: options)
+}
+
 public struct StreamOptions: Decodable {
     public let includeUsage: Bool?
     enum CodingKeys: String, CodingKey {
@@ -51,9 +62,7 @@ public struct ChatCompletionRequest: Decodable {
                 let urlStr = imageUrl.url
                 
                 if urlStr.hasPrefix("data:") {
-                    guard let commaIdx = urlStr.firstIndex(of: ",") else { return nil }
-                    let base64Str = String(urlStr[urlStr.index(after: commaIdx)...])
-                    guard let data = Data(base64Encoded: base64Str),
+                    guard let data = decodeBase64Media(urlStr),
                           let ciImage = CIImage(data: data) else { return nil }
                     return .ciImage(ciImage)
                 }
@@ -76,7 +85,7 @@ public struct ChatCompletionRequest: Decodable {
                 guard part.type == "input_audio", 
                       let audio = part.inputAudio,
                       audio.format == "wav" else { return nil }
-                return Data(base64Encoded: audio.data)
+                return decodeBase64Media(audio.data)
             }
         }
     }

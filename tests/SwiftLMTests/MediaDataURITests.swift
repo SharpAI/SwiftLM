@@ -35,7 +35,10 @@ final class MediaDataURITests: XCTestCase {
         let wav = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAD7/w=="
         let expected = try XCTUnwrap(Data(base64Encoded: wav))
         let escaped = try XCTUnwrap(wav.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
-        for input in [wav, "data:audio/wav;base64,\(wav)", "data:audio/wav;base64,\(escaped)"] {
+        for input in [
+            wav, "data:audio/wav;base64,\(wav)", "data:audio/wav;base64,\(escaped)",
+            "DaTa:audio/wav;base64,\(wav)", "DATA:audio/wav;base64,\(escaped)",
+        ] {
             let (server, core) = try messages("""
                 {"type":"input_audio","input_audio":{"data":"\(input)","format":"wav"}}
                 """)

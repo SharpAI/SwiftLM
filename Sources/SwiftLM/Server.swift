@@ -4392,26 +4392,35 @@ func handleChatStreaming(
         // ── JSON mode streaming: buffer early tokens to strip hallucinated prefixes ──
         var jsonBuffering = jsonMode
         var jsonBuffer = ""
-        func emitStopAndFinish(reasoningText: String, contentText: String) {
-            if !reasoningText.isEmpty || !contentText.isEmpty {
-                cont.yield(sseChunk(modelId: modelId,
-                                    reasoningContent: reasoningText.isEmpty ? nil : reasoningText,
-                                    content: contentText.isEmpty ? nil : contentText,
-                                    finishReason: nil,
-                                    id: streamId, created: streamCreated))
+        // A chat stream has one choice. Send its role on the first actual delta,
+        // even if the model stops before producing any visible output.
+        var sentRole = false
+        func emitDelta(_ fields: [String: Any], finishReason: String? = nil) {
+            var delta = fields
+            if !sentRole {
+                delta["role"] = "assistant"
+                sentRole = true
             }
+            cont.yield(sseChunk(modelId: modelId, delta: delta, finishReason: finishReason,
+                                id: streamId, created: streamCreated))
+        }
+
+        func emitText(reasoning: String, content: String) {
+            guard !reasoning.isEmpty || !content.isEmpty else { return }
+            var delta: [String: Any] = [:]
+            if !reasoning.isEmpty { delta["reasoning_content"] = reasoning }
+            if !content.isEmpty { delta["content"] = content }
+            emitDelta(delta)
+        }
+
+        func emitStopAndFinish(reasoningText: String, contentText: String) {
+            emitText(reasoning: reasoningText, content: contentText)
             // Drain anything still held for a partial tag that never completed.
             if enableThinking {
                 let (r, c) = tracker.flush()
-                if !r.isEmpty || !c.isEmpty {
-                    cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
-                                        content: c.isEmpty ? nil : c, finishReason: nil,
-                                        id: streamId, created: streamCreated))
-                }
+                emitText(reasoning: r, content: c)
             }
-            cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil,
-                                finishReason: hasToolCalls ? "tool_calls" : "stop",
-                                id: streamId, created: streamCreated))
+            emitDelta([:], finishReason: hasToolCalls ? "tool_calls" : "stop")
             // Stopping here means `.info` never arrives, so usage is the chunk
             // count: a slight undercount if the decoder buffered any tokens.
             let genDur = Date().timeIntervalSince(genStart)
@@ -4468,15 +4477,7 @@ func handleChatStreaming(
             }
             emittedByteCount = surviving.utf8.count
             let (rText, cText) = enableThinking ? tracker.process(surviving) : ("", surviving)
-            if !rText.isEmpty || !cText.isEmpty {
-                cont.yield(sseChunk(
-                    modelId: modelId,
-                    reasoningContent: rText.isEmpty ? nil : rText,
-                    content: cText.isEmpty ? nil : cText,
-                    finishReason: nil,
-                    id: streamId, created: streamCreated
-                ))
-            }
+            emitText(reasoning: rText, content: cText)
         }
         // Drains any buffered JSON prefix, withheld stop-sequence tail, and partial
         // thinking tag so pending text is emitted in wire order before a tool call
@@ -4487,21 +4488,11 @@ func handleChatStreaming(
                 let (r, c) = enableThinking
                     ? tracker.process(heldStopTail) : ("", heldStopTail)
                 heldStopTail = ""
-                if !r.isEmpty || !c.isEmpty {
-                    cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
-                                        content: c.isEmpty ? nil : c, finishReason: nil,
-                                        id: streamId, created: streamCreated))
-                }
+                emitText(reasoning: r, content: c)
             }
             if enableThinking {
                 let (r, c) = tracker.flush()
-                if !r.isEmpty || !c.isEmpty {
-                    cont.yield(sseChunk(modelId: modelId,
-                                        reasoningContent: r.isEmpty ? nil : r,
-                                        content: c.isEmpty ? nil : c,
-                                        finishReason: nil,
-                                        id: streamId, created: streamCreated))
-                }
+                emitText(reasoning: r, content: c)
             }
         }
 
@@ -4595,19 +4586,7 @@ func handleChatStreaming(
                     emitStopAndFinish(reasoningText: reasoningText, contentText: contentText)
                     break generationLoop
                 } else {
-                    // Emit the chunk — reasoning_content and/or content as appropriate
-                    let hasReasoning = !reasoningText.isEmpty
-                    let hasContent = !contentText.isEmpty
-                    if hasReasoning || hasContent {
-                        cont.yield(sseChunk(
-                            modelId: modelId,
-                            reasoningContent: hasReasoning ? reasoningText : nil,
-                            content: hasContent ? contentText : nil,
-                            finishReason: nil,
-                            id: streamId, created: streamCreated
-                        ))
-                    }
-                    // If tracker buffer is holding a partial tag, nothing to emit yet — that's fine.
+                    emitText(reasoning: reasoningText, content: contentText)
                 }
 
             case .toolCall(let tc) where allowedToolCalls?.contains(tc.function.name) == false:
@@ -4633,9 +4612,12 @@ func handleChatStreaming(
                 unscannedStopChars = 0
                 hasToolCalls = true
                 let argsJson = serializeToolCallArgs(tc.function.arguments)
-                cont.yield(sseToolCallChunk(
-                    modelId: modelId, index: toolCallIndex, toolCallID: responseToolCallID(tc.id),
-                    name: tc.function.name, arguments: argsJson, id: streamId, created: streamCreated))
+                emitDelta(["tool_calls": [[
+                    "index": toolCallIndex,
+                    "id": responseToolCallID(tc.id),
+                    "type": "function",
+                    "function": ["name": tc.function.name, "arguments": argsJson],
+                ] as [String: Any]]])
                 toolCallIndex += 1
 
             case .rejectedToolCall(let rejection):
@@ -4676,7 +4658,7 @@ func handleChatStreaming(
                     // Flush any buffered JSON prefix, withheld stop-sequence tail, or
                     // partial thinking tag before the finish chunk (#108, #233).
                     flushPendingText()
-                    cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil, finishReason: reason, id: streamId, created: streamCreated))
+                    emitDelta([:], finishReason: reason)
                     let genDur = Date().timeIntervalSince(genStart)
                     let genTokPerSec = genDur > 0 ? Double(completionTokenCount) / genDur : 0
                     if includeUsage {
@@ -5974,31 +5956,16 @@ func sseErrorChunk(_ error: Error) -> String {
 }
 
 /// Build a chat.completion.chunk SSE event.
-/// - reasoningContent: if non-nil, added to delta as "reasoning_content" (llama-server thinking style)
-/// - content: if non-nil, added to delta as "content" (standard response text)
-/// Both may be nil simultaneously (used for the final finish_reason chunk).
-func sseChunk(
+private func sseChunk(
     modelId: String,
-    reasoningContent: String?,
-    content: String?,
+    delta: [String: Any],
     finishReason: String?,
-    id: String = "chatcmpl-\(UUID().uuidString)",
-    created: Int = Int(Date().timeIntervalSince1970)
+    id: String,
+    created: Int
 ) -> String {
-    var deltaObj: [String: Any] = [:]
-    // Always include role on the very first chunk when we have content
-    if reasoningContent != nil || content != nil {
-        deltaObj["role"] = "assistant"
-    }
-    if let rc = reasoningContent {
-        deltaObj["reasoning_content"] = rc
-    }
-    if let c = content {
-        deltaObj["content"] = c
-    }
     var choiceObj: [String: Any] = [
         "index": 0,
-        "delta": deltaObj,
+        "delta": delta,
     ]
     if let finishReason {
         choiceObj["finish_reason"] = finishReason
@@ -6079,40 +6046,6 @@ func sseUsageChunk(
 private func responseToolCallID(_ id: String?) -> String {
     if let id, !id.isEmpty { return id }
     return "call_\(UUID().uuidString.prefix(8))"
-}
-
-func sseToolCallChunk(
-    modelId: String,
-    index: Int,
-    toolCallID: String,
-    name: String,
-    arguments: String,
-    id: String = "chatcmpl-\(UUID().uuidString)",
-    created: Int = Int(Date().timeIntervalSince1970)
-) -> String {
-    let chunk: [String: Any] = [
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": modelId,
-        "choices": [[
-            "index": 0,
-            "delta": [
-                "role": "assistant",
-                "tool_calls": [[
-                    "index": index,
-                    "id": toolCallID,
-                    "type": "function",
-                    "function": [
-                        "name": name,
-                        "arguments": arguments,
-                    ] as [String: Any],
-                ] as [String: Any]],
-            ] as [String: Any],
-        ] as [String: Any]]
-    ]
-    let data = try! JSONSerialization.data(withJSONObject: chunk)
-    return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
 }
 
 func sseTextChunk(

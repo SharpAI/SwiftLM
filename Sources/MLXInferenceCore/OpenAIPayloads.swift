@@ -9,7 +9,7 @@ import MLXLMCommon
 
 /// Decode a media payload, unescaping only the body of a data URI before Base64 decoding.
 package func decodeBase64Media(_ input: String, options: Data.Base64DecodingOptions = []) -> Data? {
-    guard input.hasPrefix("data:") else {
+    guard input.prefix(5).lowercased() == "data:" else {
         return Data(base64Encoded: input, options: options)
     }
     guard let comma = input.firstIndex(of: ",") else { return nil }

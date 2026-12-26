@@ -4633,7 +4633,9 @@ func handleChatStreaming(
                 unscannedStopChars = 0
                 hasToolCalls = true
                 let argsJson = serializeToolCallArgs(tc.function.arguments)
-                cont.yield(sseToolCallChunk(modelId: modelId, index: toolCallIndex, name: tc.function.name, arguments: argsJson, id: streamId, created: streamCreated))
+                cont.yield(sseToolCallChunk(
+                    modelId: modelId, index: toolCallIndex, toolCallID: responseToolCallID(tc.id),
+                    name: tc.function.name, arguments: argsJson, id: streamId, created: streamCreated))
                 toolCallIndex += 1
 
             case .rejectedToolCall(let rejection):
@@ -4804,7 +4806,7 @@ func handleChatNonStreaming(
             segment = ""
             let argsJson = serializeToolCallArgs(tc.function.arguments)
             collectedToolCalls.append(ToolCallResponse(
-                id: "call_\(UUID().uuidString.prefix(8))",
+                id: responseToolCallID(tc.id),
                 type: "function",
                 function: ToolCallFunction(name: tc.function.name, arguments: argsJson)
             ))
@@ -6073,9 +6075,16 @@ func sseUsageChunk(
     return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
 }
 
+// Some chat templates (e.g. Mistral) require format-specific IDs when replaying tool history.
+private func responseToolCallID(_ id: String?) -> String {
+    if let id, !id.isEmpty { return id }
+    return "call_\(UUID().uuidString.prefix(8))"
+}
+
 func sseToolCallChunk(
     modelId: String,
     index: Int,
+    toolCallID: String,
     name: String,
     arguments: String,
     id: String = "chatcmpl-\(UUID().uuidString)",
@@ -6092,7 +6101,7 @@ func sseToolCallChunk(
                 "role": "assistant",
                 "tool_calls": [[
                     "index": index,
-                    "id": "call_\(UUID().uuidString.prefix(8))",
+                    "id": toolCallID,
                     "type": "function",
                     "function": [
                         "name": name,

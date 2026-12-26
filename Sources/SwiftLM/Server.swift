@@ -4075,9 +4075,9 @@ struct ThinkingStateTracker {
     /// (such as `<|channel>thought` at end of stream), consume it rather than emitting
     /// the raw control marker as ordinary text.
     mutating func flush() -> (reasoning: String, content: String) {
-        atStart = false  // A tool call can flush the tracker before more text arrives.
         defer { buffer = "" }
         guard !buffer.isEmpty else { return ("", "") }
+        atStart = false  // A tool call can flush a partial "thought" prefix before more text arrives.
         switch phase {
         case .responding:
             if Self.openTags.contains(buffer) {

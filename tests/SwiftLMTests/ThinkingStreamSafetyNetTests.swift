@@ -189,6 +189,26 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(result.content, "{\"ok\":true}")
     }
 
+    func testLeadingThoughtMarkerAfterInitialToolCall() async throws {
+        let result = try await streamDeltas(for: [
+            .toolCall(.init(function: .init(name: "echo", arguments: [:]))),
+            .chunk("th", tokenId: 1),
+            .chunk("ought\nplan<channel|>answer", tokenId: 2),
+        ])
+        XCTAssertEqual(result.reasoning, "plan")
+        XCTAssertEqual(result.content, "answer")
+    }
+
+    func testFlushedPartialMarkerConsumesStartBeforeToolCall() async throws {
+        let result = try await streamDeltas(for: [
+            .chunk("th", tokenId: 1),
+            .toolCall(.init(function: .init(name: "echo", arguments: [:]))),
+            .chunk("thought\nliteral", tokenId: 2),
+        ])
+        XCTAssertEqual(result.reasoning, "")
+        XCTAssertEqual(result.content, "ththought\nliteral")
+    }
+
     func testIncompleteAndMidReplyThoughtMarkersStayLiteral() async throws {
         let partial = try await streamDeltas(for: [.chunk("thought", tokenId: 1)])
         XCTAssertEqual(partial.content, "thought")

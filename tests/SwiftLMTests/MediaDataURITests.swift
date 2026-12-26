@@ -16,18 +16,52 @@ final class MediaDataURITests: XCTestCase {
     }
 
     func testPercentEncodedImageDataURI() throws {
-        // The 1x1 PNG from VLMExtractionTests, with '+' and '=' escaped.
-        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk%2BA8AAQUBAScY42YAAAAASUVORK5CYII%3D"
-        let (server, core) = try messages("""
-            {"type":"image_url","image_url":{"url":"data:image/png;base64,\(png)"}}
-            """)
-        for images in [server.toChatMessage().images, core.extractImages()] {
-            guard case .ciImage(let image)? = images.first?.source else {
-                XCTFail("Expected a decoded PNG")
-                continue
+        // The 1x1 PNG from VLMExtractionTests.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let escaped = try XCTUnwrap(png.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+        let bytes = try XCTUnwrap(Data(base64Encoded: png))
+        let raw = bytes.map { String(format: "%%%02X", $0) }.joined()
+        for input in [
+            "data:image/png;base64,\(escaped)", "DaTa:image/png;base64,\(png)",
+            "DATA:image/png;base64,\(escaped)", "DaTa:image/png,\(raw)",
+            "DATA:image/png;base64,%20\(png)",
+        ] {
+            let (server, core) = try messages("""
+                {"type":"image_url","image_url":{"url":"\(input)"}}
+                """)
+            for images in [server.toChatMessage().images, core.extractImages()] {
+                guard case .ciImage(let image)? = images.first?.source else {
+                    XCTFail("Expected a decoded PNG for \(input)")
+                    continue
+                }
+                XCTAssertEqual(image.extent.width, 1)
+                XCTAssertEqual(image.extent.height, 1)
             }
-            XCTAssertEqual(image.extent.width, 1)
-            XCTAssertEqual(image.extent.height, 1)
+        }
+    }
+
+    func testInvalidImageDataURIsAreDropped() throws {
+        for input in ["data:image/png;base64,AA==", "DaTa:image/png;base64,not-base64", "DATA:image/png;base64"] {
+            let (server, core) = try messages("""
+                {"type":"image_url","image_url":{"url":"\(input)"}}
+                """)
+            XCTAssertTrue(server.toChatMessage().images.isEmpty)
+            XCTAssertTrue(core.extractImages().isEmpty)
+        }
+    }
+
+    func testImageReferencesStayURLs() throws {
+        for input in ["https://example.com/DaTa:photo.png", "file:///tmp/DATA:photo.png"] {
+            let (server, core) = try messages("""
+                {"type":"image_url","image_url":{"url":"\(input)"}}
+                """)
+            for images in [server.toChatMessage().images, core.extractImages()] {
+                guard case .url(let url)? = images.first?.source else {
+                    XCTFail("Expected an image URL")
+                    continue
+                }
+                XCTAssertEqual(url.absoluteString, input)
+            }
         }
     }
 

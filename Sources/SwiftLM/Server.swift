@@ -6185,10 +6185,7 @@ struct ChatCompletionRequest: Decodable {
         /// Extract images from multipart content (base64 data URIs and HTTP URLs)
         func extractImages() -> [UserInput.Image] {
             guard let content = content, case .parts(let parts) = content else { return [] }
-            return parts.compactMap { part -> UserInput.Image? in
-                guard part.type == "image_url", let imageUrl = part.imageUrl else { return nil }
-                return decodeImageURL(imageUrl.url)
-            }
+            return parts.compactMap(\.image)
         }
 
         /// Extract audio from multipart content
@@ -6269,7 +6266,7 @@ struct ChatCompletionRequest: Decodable {
     struct ContentPart: Decodable {
         let type: String
         let text: String?
-        let imageUrl: ImageUrlContent?
+        let image: UserInput.Image?
         let inputAudio: InputAudioContent?
 
         enum CodingKeys: String, CodingKey {
@@ -6292,12 +6289,26 @@ struct ChatCompletionRequest: Decodable {
 
             type = kind
             text = try payload(.text)
-            imageUrl = try payload(.imageUrl)
+            let imageUrl: ImageUrlContent? = try payload(.imageUrl)
             inputAudio = try payload(.inputAudio)
+
+            guard kind == CodingKeys.imageUrl.rawValue, let imageUrl else {
+                image = nil
+                return
+            }
+            // Decode once while the request path is available for a 400 response.
+            image = decodeImageURL(imageUrl.url)
+            if image == nil && hasDataScheme(imageUrl.url) {
+                throw DecodingError.dataCorrupted(.init(
+                    codingPath: decoder.codingPath + [CodingKeys.imageUrl, ImageUrlContent.CodingKeys.url],
+                    debugDescription: "Could not decode the image in the data URL."
+                ))
+            }
         }
     }
 
     struct ImageUrlContent: Decodable {
+        enum CodingKeys: String, CodingKey { case url, detail }
         let url: String
         let detail: String?
     }

@@ -7,7 +7,7 @@ import MLXVLM
 #endif
 import MLXLMCommon
 
-private func hasDataScheme(_ input: String) -> Bool {
+package func hasDataScheme(_ input: String) -> Bool {
     input.prefix(5).lowercased() == "data:"
 }
 

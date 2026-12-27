@@ -40,12 +40,12 @@ final class MediaDataURITests: XCTestCase {
         }
     }
 
-    func testInvalidImageDataURIsAreDropped() throws {
+    func testCoreStillDropsUndecodableImageDataURIs() throws {
         for input in ["data:image/png;base64,AA==", "DaTa:image/png;base64,not-base64", "DATA:image/png;base64"] {
-            let (server, core) = try messages("""
-                {"type":"image_url","image_url":{"url":"\(input)"}}
-                """)
-            XCTAssertTrue(server.toChatMessage().images.isEmpty)
+            let data = Data("""
+                {"role":"user","content":[{"type":"image_url","image_url":{"url":"\(input)"}}]}
+                """.utf8)
+            let core = try JSONDecoder().decode(MLXInferenceCore.ChatCompletionRequest.Message.self, from: data)
             XCTAssertTrue(core.extractImages().isEmpty)
         }
     }

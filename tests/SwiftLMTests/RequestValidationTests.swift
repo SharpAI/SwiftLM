@@ -112,6 +112,25 @@ final class RequestValidationTests: XCTestCase {
         XCTAssertEqual(payload["param"] as? String, "messages.0.content.1.image_url.url")
     }
 
+    func testUndecodableImageDataURIRejectsTheRequestAndNamesTheURL() throws {
+        for input in ["data:image/png;base64,AA==", "DaTa:image/png;base64,not-base64", "DATA:image/png;base64"] {
+            let error = try captureDecodingError {
+                try decodeChat(#"""
+                    {"messages":[{"role":"user","content":[
+                        {"type":"text","text":"Describe this image."},
+                        {"type":"image_url","image_url":{"url":"\#(input)"}}
+                    ]}]}
+                    """#)
+            }
+            XCTAssertEqual(invalidRequestResponse(error).status, .badRequest)
+            let payload = try errorObject(invalidRequestJSON(error))
+            XCTAssertEqual(payload["type"] as? String, "invalid_request_error")
+            XCTAssertEqual(payload["param"] as? String, "messages.0.content.1.image_url.url")
+            let message = try XCTUnwrap(payload["message"] as? String)
+            XCTAssertFalse(message.contains(input))
+        }
+    }
+
     func testMissingOrNullPartPayloadNamesTheDeclaredField() throws {
         for type in ["text", "image_url", "input_audio"] {
             for part in [#"{"type":"\#(type)"}"#, #"{"type":"\#(type)","\#(type)":null}"#] {
@@ -129,11 +148,21 @@ final class RequestValidationTests: XCTestCase {
         }
     }
 
+    func testUnusedImageURLOnTextPartIsNotDecoded() throws {
+        let request = try decodeChat(#"""
+            {"messages":[{"role":"user","content":[
+                {"type":"text","text":"Hello","image_url":{"url":"data:image/png;base64,AA=="}}
+            ]}]}
+            """#)
+        XCTAssertEqual(request.messages.first?.textContent, "Hello")
+        XCTAssertTrue(try XCTUnwrap(request.messages.first).extractImages().isEmpty)
+    }
+
     func testMultipartContentRequiresOnlyTheDeclaredPayload() throws {
         let request = try decodeChat(#"""
             {"messages":[{"role":"user","content":[
                 {"type":"text","text":"Describe this.","image_url":null},
-                {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},
+                {"type":"image_url","image_url":{"url":"https://example.com/image.png"}},
                 {"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}
             ]}]}
             """#)

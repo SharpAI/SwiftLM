@@ -7,9 +7,13 @@ import MLXVLM
 #endif
 import MLXLMCommon
 
+private func hasDataScheme(_ input: String) -> Bool {
+    input.prefix(5).lowercased() == "data:"
+}
+
 /// Decode a media payload, unescaping only the body of a data URI before Base64 decoding.
 package func decodeBase64Media(_ input: String, options: Data.Base64DecodingOptions = []) -> Data? {
-    guard input.prefix(5).lowercased() == "data:" else {
+    guard hasDataScheme(input) else {
         return Data(base64Encoded: input, options: options)
     }
     guard let comma = input.firstIndex(of: ",") else { return nil }
@@ -17,6 +21,21 @@ package func decodeBase64Media(_ input: String, options: Data.Base64DecodingOpti
     guard let base64 = payload.removingPercentEncoding else { return nil }
     return Data(base64Encoded: base64, options: options)
 }
+
+#if canImport(MLXVLM) && canImport(CoreImage)
+package func decodeImageURL(_ input: String) -> UserInput.Image? {
+    guard hasDataScheme(input) else {
+        return URL(string: input).map(UserInput.Image.url)
+    }
+    if let data = decodeBase64Media(input) {
+        return CIImage(data: data).map(UserInput.Image.ciImage)
+    }
+    // Data URLs can also contain escaped bytes or whitespace in Base64.
+    // Pass bytes to Core Image so a failed load does not log the entire URL.
+    guard let url = URL(string: input), let data = try? Data(contentsOf: url) else { return nil }
+    return CIImage(data: data).map(UserInput.Image.ciImage)
+}
+#endif
 
 public struct StreamOptions: Decodable {
     public let includeUsage: Bool?
@@ -59,22 +78,7 @@ public struct ChatCompletionRequest: Decodable {
             guard let content = content, case .parts(let parts) = content else { return [] }
             return parts.compactMap { part -> UserInput.Image? in
                 guard part.type == "image_url", let imageUrl = part.imageUrl else { return nil }
-                let urlStr = imageUrl.url
-                
-                if urlStr.hasPrefix("data:") {
-                    guard let data = decodeBase64Media(urlStr),
-                          let ciImage = CIImage(data: data) else { return nil }
-                    return .ciImage(ciImage)
-                }
-                
-                if let url = URL(string: urlStr), (url.scheme == "http" || url.scheme == "https") {
-                    return .url(url)
-                }
-                
-                if let url = URL(string: urlStr) {
-                    return .url(url)
-                }
-                return nil
+                return decodeImageURL(imageUrl.url)
             }
         }
 #endif

@@ -54,6 +54,12 @@ private func swiftBuddyJSONString(_ value: String) -> String {
     return string
 }
 
+private func swiftBuddyInvalidRequest(_ message: String) -> Response {
+    let body = #"{"error":{"message":\#(swiftBuddyJSONString(message)),"type":"invalid_request_error"}}"#
+    return Response(status: .badRequest, headers: swiftBuddyJSONHeaders,
+                    body: .init(byteBuffer: ByteBuffer(string: body)))
+}
+
 private struct SwiftBuddyCORSMiddleware<Context: RequestContext>: RouterMiddleware {
     let allowedOrigin: String
 
@@ -238,6 +244,30 @@ final class ServerManager: ObservableObject {
         }
     }
 
+    private struct InvalidMessageContent: LocalizedError {
+        let messageIndex: Int
+
+        var errorDescription: String? {
+            "Invalid content in message at index \(messageIndex)"
+        }
+    }
+
+    nonisolated static func parseContent(_ content: Any?, messageIndex: Int) throws -> String {
+        guard let content, !(content is NSNull) else { return "" }
+        if let text = content as? String { return text }
+
+        let invalidContent = InvalidMessageContent(messageIndex: messageIndex)
+        guard let parts = content as? [Any] else { throw invalidContent }
+        return try parts.compactMap { part -> String? in
+            guard let fields = part as? [String: Any], let type = fields["type"] as? String else {
+                throw invalidContent
+            }
+            guard type == "text" else { return nil }
+            guard let text = fields["text"] as? String else { throw invalidContent }
+            return text
+        }.joined(separator: "\n")
+    }
+
     nonisolated static func makeRouter(
         configuration: ServerStartupConfiguration,
         modelState: @escaping @Sendable () async -> (ModelState, String?),
@@ -283,26 +313,33 @@ final class ServerManager: ObservableObject {
             guard let bodyData = try? await request.body.collect(upTo: 4 * 1024 * 1024),
                   let json = try? JSONSerialization.jsonObject(with: Data(buffer: bodyData)) as? [String: Any]
             else {
-                let err = #"{"error":{"message":"Invalid JSON body","type":"invalid_request_error"}}"#
-                return Response(status: .badRequest, headers: swiftBuddyJSONHeaders,
-                                body: .init(byteBuffer: ByteBuffer(string: err)))
+                return swiftBuddyInvalidRequest("Invalid JSON body")
             }
 
             let streamRequested = json["stream"] as? Bool ?? false
 
             // 2. Map messages
+            guard let messages = json["messages"] as? [Any] else {
+                return swiftBuddyInvalidRequest("'messages' must be an array")
+            }
             var chatMessages: [ChatMessage] = []
-            if let msgs = json["messages"] as? [[String: Any]] {
-                for m in msgs {
-                    let role    = m["role"]    as? String ?? "user"
-                    let content = m["content"] as? String ?? ""
-                    switch role {
-                    case "system", "developer": chatMessages.append(.system(content))
-                    case "assistant":           chatMessages.append(.assistant(content))
-                    case "tool":                chatMessages.append(.tool(content))
-                    case "user":                chatMessages.append(.user(content))
-                    default:                    chatMessages.append(.user(content))
-                    }
+            for (index, value) in messages.enumerated() {
+                guard let message = value as? [String: Any] else {
+                    return swiftBuddyInvalidRequest("Message at index \(index) must be an object")
+                }
+                let role = message["role"] as? String ?? "user"
+                let content: String
+                do {
+                    content = try Self.parseContent(message["content"], messageIndex: index)
+                } catch {
+                    return swiftBuddyInvalidRequest(error.localizedDescription)
+                }
+                switch role {
+                case "system", "developer": chatMessages.append(.system(content))
+                case "assistant":           chatMessages.append(.assistant(content))
+                case "tool":                chatMessages.append(.tool(content))
+                case "user":                chatMessages.append(.user(content))
+                default:                    chatMessages.append(.user(content))
                 }
             }
 

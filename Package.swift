@@ -126,7 +126,10 @@ let package = Package(
         // ── Automated Test Harness ──────────────────────────────────
         .testTarget(
             name: "SwiftBuddyTests",
-            dependencies: ["SwiftBuddy", "MLXInferenceCore"]
+            dependencies: [
+                "SwiftBuddy", "MLXInferenceCore",
+                .product(name: "HummingbirdTesting", package: "hummingbird"),
+            ]
         ),
         .testTarget(
             name: "SwiftLMTests",

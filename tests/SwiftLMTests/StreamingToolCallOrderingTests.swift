@@ -65,6 +65,33 @@ final class StreamingToolCallOrderingTests: XCTestCase {
             promptTime: 0, generationTime: 0, stopReason: stopReason)
     }
 
+    func testOnlyTheFirstChatDeltaCarriesTheAssistantRole() async throws {
+        // An immediate stop can make the finish chunk the only choice the client sees.
+        let cases: [(String, [Generation])] = [
+            ("empty", [.info(completionInfo(tokens: 0))]),
+            ("split stop", [.chunk("E", tokenId: 0), .chunk("ND", tokenId: 1)]),
+            ("text", [.chunk("one", tokenId: 0), .chunk(" two", tokenId: 1), .info(completionInfo())]),
+            ("tools", [.toolCall(weatherCall()), .toolCall(weatherCall()), .info(completionInfo())]),
+            ("mixed", [.chunk("Checking", tokenId: 0), .toolCall(weatherCall()), .info(completionInfo())]),
+        ]
+        for (label, events) in cases {
+            let stream = makeStream(events)
+            let slot = await acquiredSlot()
+            let response = handleChatStreaming(
+                startGeneration: { (stream, nil) }, modelId: "test-model",
+                stopSequences: ["END"], includeUsage: true, promptTokenCount: 4,
+                tokenEcho: false, slot: slot, stats: ServerStats(),
+                genStart: Date(), prefillStart: Date(), emitPrefillProgress: false)
+            let frames = try await collectSSEJSON(from: response)
+            let deltas = frames.compactMap { frame -> [String: Any]? in
+                let choice = (frame["choices"] as? [[String: Any]])?.first
+                return choice?["delta"] as? [String: Any]
+            }
+            XCTAssertEqual(deltas.first?["role"] as? String, "assistant", label)
+            XCTAssertTrue(deltas.dropFirst().allSatisfy { $0["role"] == nil }, label)
+        }
+    }
+
     // MARK: - Tool-call IDs are independent of the completion ID
 
     func testStreamingPreservesToolCallIDAndFillsMissingID() async throws {

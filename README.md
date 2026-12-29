@@ -309,6 +309,7 @@ Model: [`Thump604/DeepSeek-V4-Flash-MLX-Q3-mixed-gs128-affine`](https://huggingf
 - 🔌 **OpenAI-compatible**: Drop-in replacement for OpenAI SDKs (`/v1/chat/completions`, streaming, etc).
 - 🧠 **Smart Model Routing**: Loads HuggingFace format models directly, with native Safetensors parsing.
 - 👁️ **Vision-Language Models (VLM)**: Native multimodal vision processing natively on Metal via the `--vision` flag, supporting real-time base64 image parsing (e.g., Qwen2-VL, PaliGemma).
+- **SAM 2.1 image segmentation** uses Core ML on macOS to turn a bounding box into a full-resolution mask. [Usage](#sam-21-image-segmentation)
 - 🎧 **Audio-Language Models (ALM)**: High-performance audio ingestion via the `--audio` flag, decoding OpenAI-spec `input_audio` payloads with AVFoundation WAV extraction.
 - ⚡️ **TurboQuantization Integrated**: Custom low-level MLX Metal primitives that apply extremely fast quantization for KV caching out-of-the-box.
 - 💾 **SSD Expert Streaming (10x)**: High-performance NVMe streaming that loads Mixture of Experts (MoE) layers directly from SSD to GPU — engineered by [@ericjlake](https://github.com/ericjlake), achieving **10x speedup** (0.58 → 5.91 tok/s) on 122B+ models with only ~10 GB resident memory. Uses cross-projection batching, concurrent pread (QD=24), asyncEval pipeline, and runtime top-k expert selection.
@@ -608,6 +609,8 @@ python3 tests/run_4models_benchmark.py
 | `/health` | GET | Server health + loaded model capabilities |
 | `/v1/models` | GET | List available models |
 | `/v1/chat/completions` | POST | Chat completions (LLM and VLM support, multi-turn, system prompts) |
+| `/v1/vision/capabilities` | GET | Segmentation models, availability, and input limits |
+| `/v1/vision/segment` | POST | SAM 2.1 segmentation from a bounding box in original-image pixels |
 
 ## 💻 Usage Examples
 
@@ -652,6 +655,23 @@ curl http://localhost:5413/v1/chat/completions \
 ```
 ---
 
+### SAM 2.1 image segmentation
+
+On macOS, keep the three `.mlpackage` bundles together in a local directory and pass that directory when starting SwiftLM. [Pinned Apple SAM 2.1 Tiny FP16 packages](https://huggingface.co/apple/coreml-sam2.1-tiny/tree/39ae0a8a83e5e6cd196e804bf7cccc5f8171f306)
+
+```bash
+./SwiftLM --model mlx-community/Qwen2.5-3B-Instruct-4bit \
+  --sam2-model-dir /path/to/sam2-models
+```
+
+Query the running server for `sam2.1-hiera-tiny` with `available: true`.
+
+```bash
+curl -fsS http://127.0.0.1:5413/v1/vision/capabilities
+```
+
+Submit an upright JPEG and an original-pixel `xyxy` box to `/v1/vision/segment`. The response includes an original-size binary PNG mask, its bounding box, and the model revision. [Aegis integration and request fields](docs/AEGIS_INTEGRATION.md#sam-21-for-datasets)
+
 
 ## ⚙️ CLI Options
 
@@ -661,6 +681,7 @@ curl http://localhost:5413/v1/chat/completions \
 | `--port` | `5413` | Port to listen on |
 | `--host` | `127.0.0.1` | Host to bind |
 | `--vision` | `false` | Enable VLM (vision-language model) mode for image inputs |
+| `--sam2-model-dir` | `SWIFTLM_SAM2_MODEL_DIR` if set | Directory containing the three pinned Apple SAM 2.1 Tiny Core ML packages |
 | `--audio` | `false` | Enable ALM (audio-language model) mode for audio inputs |
 | `--no-vision` | `false` | Load a vision-capable checkpoint as a text-only LLM, skipping VLM auto-detection. Text-only workloads (coding agents) then get the prompt cache, which is still skipped for many VLM-loaded models (text-only requests on Gemma 4 and Qwen3.5/3.6 are already cached, so the flag is unnecessary there). Mutually exclusive with `--vision` |
 | `--max-tokens` | `2048` | Max tokens limit per generation |

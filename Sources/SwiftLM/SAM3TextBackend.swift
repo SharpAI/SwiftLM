@@ -76,7 +76,7 @@ struct SAM3TextBackend: Sendable {
         let nms_threshold = 0.5
     }
 
-    private func request(_ path: String, body: Data? = nil, limit: Int,
+    func request(_ path: String, body: Data? = nil, limit: Int,
                          timeout: TimeInterval) async throws -> Data {
         try Task.checkCancellation()
         var req = URLRequest(url: origin.appendingPathComponent(path))
@@ -151,6 +151,13 @@ struct SAM3TextBackend: Sendable {
 
     func isAvailable() async -> Bool {
         (try? await healthyStatus()) != nil
+    }
+
+    func checkTrackingAvailability() async throws {
+        let health = try await healthyStatus()
+        if let slots = health.slots, let busy = health.slots_busy, slots > 0, busy >= slots {
+            throw SAM3TextError.busy
+        }
     }
 
     func segment(_ input: SAM3TextInput) async throws -> [SAM3TextCandidate] {

@@ -612,6 +612,7 @@ python3 tests/run_4models_benchmark.py
 | `/v1/chat/completions` | POST | Chat completions (LLM and VLM support, multi-turn, system prompts) |
 | `/v1/vision/capabilities` | GET | Segmentation models, availability, and input limits |
 | `/v1/vision/segment` | POST | Single-image segmentation from a SAM 2.1 box prompt or a SAM 3 text prompt |
+| `/v1/vision/track` | POST | SAM 3 video mask propagation over a frame range from a confirmed keyframe box |
 
 ## 💻 Usage Examples
 
@@ -687,6 +688,10 @@ cmake --build build --target sam3-server -j
 ```
 
 When starting SwiftLM, add `--sam3-server-url http://127.0.0.1:8080` to the usual options, or set `SWIFTLM_SAM3_SERVER_URL`. The flag takes precedence. Query `/v1/vision/capabilities` for `sam3` with `available: true`, then send a single upright JPEG and `prompt: {"type":"text","text":"mug"}` to `/v1/vision/segment`. The response contains up to eight scored candidate masks in original-image coordinates. [Aegis request and response fields](docs/AEGIS_INTEGRATION.md#sam-3-text-prompts-for-datasets)
+
+### SAM 3 video tracking
+
+The same local SAM 3 server supports forward mask propagation. Check the `video_tracking` field in the available `sam3` capability, then send a confirmed keyframe box and up to sixteen consecutive upright JPEG frames to `/v1/vision/track`. To redo an interval, send the newly confirmed box and frames for that interval with the same application track ID. Each propagation request starts a fresh tracker and returns review candidates for its own range. [Aegis video tracking contract](docs/AEGIS_INTEGRATION.md#sam-3-video-tracking-for-datasets)
 
 
 ## ⚙️ CLI Options

@@ -137,9 +137,13 @@ final class SAM3VideoTrackingTests: XCTestCase {
         XCTAssertEqual(seed["image_base64"] as? String, input.frames[0].jpeg.base64EncodedString())
         XCTAssertEqual(seed["multimask"] as? Bool, false)
         XCTAssertEqual(seed["box"] as? [String: Int], ["x0": 1, "y0": 0, "x1": 4, "y1": 3])
-        XCTAssertEqual(posts[2]["id"] as? String, posts[0]["id"] as? String)
-        XCTAssertEqual(posts[4]["id"] as? String, posts[0]["id"] as? String)
-        XCTAssertNotEqual(posts[0]["id"] as? String, posts[5]["id"] as? String)
+        let firstID = try XCTUnwrap(posts[1]["id"] as? String)
+        let secondID = try XCTUnwrap(posts[6]["id"] as? String)
+        XCTAssertFalse(firstID.isEmpty)
+        XCTAssertFalse(secondID.isEmpty)
+        XCTAssertNotEqual(firstID, secondID)
+        for index in [2, 3, 4] { XCTAssertEqual(posts[index]["id"] as? String, firstID) }
+        for index in [7, 8] { XCTAssertEqual(posts[index]["id"] as? String, secondID) }
         XCTAssertEqual(posts[6]["box"] as? [String: Int], ["x0": 2, "y0": 1, "x1": 5, "y1": 3])
         XCTAssertEqual(posts[2]["image_base64"] as? String, input.frames[1].jpeg.base64EncodedString())
         XCTAssertEqual(posts[3]["image_base64"] as? String, input.frames[2].jpeg.base64EncodedString())
@@ -245,13 +249,28 @@ final class SAM3VideoTrackingTests: XCTestCase {
         cases.append(invalid)
         invalid = original
         invalid["frames"] = [["frame_index": 7, "image": ["mime_type": "image/jpeg", "width": 8,
-                                                            "height": 4, "base64": "bm90LWpwZWc="]]]
+                                                            "height": 4, "base64": "not!base64"]]]
         invalid["end_frame"] = 7
         cases.append(invalid)
         for value in cases {
             let response = try await request("/v1/vision/track", method: .post, body: value, service: service)
             XCTAssertEqual(response.status, .badRequest)
         }
+        // Valid Base64 can still contain invalid JPEG bytes. The production
+        // backend decodes images before contacting the native tracker.
+        let native = VideoNativeFixture()
+        let backend = try XCTUnwrap(SAM3TextBackend(serverURL: "http://127.0.0.1:1234",
+                                                     transport: { try await native.respond($0, limit: $1) }))
+        let valid = try input()
+        let invalidFrame = SAM3VideoFrameInput(frameIndex: 7, width: 8, height: 4, jpeg: Data("not-jpeg".utf8))
+        let invalidVideo = SAM3VideoInput(trackID: valid.trackID, startFrame: 7, endFrame: 9,
+                                         keyframeBox: valid.keyframeBox, frames: [invalidFrame] + Array(valid.frames.dropFirst()))
+        do {
+            _ = try await backend.track(invalidVideo)
+            XCTFail("Invalid JPEG was accepted")
+        } catch SAM3TextError.invalidImage {}
+        let nativeRequests = await native.requests
+        XCTAssertTrue(nativeRequests.isEmpty)
     }
 
     func testVideoBoundsAndUnconfiguredService() async throws {

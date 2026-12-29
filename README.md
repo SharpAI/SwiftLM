@@ -310,6 +310,7 @@ Model: [`Thump604/DeepSeek-V4-Flash-MLX-Q3-mixed-gs128-affine`](https://huggingf
 - 🧠 **Smart Model Routing**: Loads HuggingFace format models directly, with native Safetensors parsing.
 - 👁️ **Vision-Language Models (VLM)**: Native multimodal vision processing natively on Metal via the `--vision` flag, supporting real-time base64 image parsing (e.g., Qwen2-VL, PaliGemma).
 - **SAM 2.1 image segmentation** uses Core ML on macOS to turn a bounding box into a full-resolution mask. [Usage](#sam-21-image-segmentation)
+- **SAM 3 text image segmentation** uses a local `sam3-server` to return masks for multiple objects matching a text prompt. [Usage](#sam-3-text-image-segmentation)
 - 🎧 **Audio-Language Models (ALM)**: High-performance audio ingestion via the `--audio` flag, decoding OpenAI-spec `input_audio` payloads with AVFoundation WAV extraction.
 - ⚡️ **TurboQuantization Integrated**: Custom low-level MLX Metal primitives that apply extremely fast quantization for KV caching out-of-the-box.
 - 💾 **SSD Expert Streaming (10x)**: High-performance NVMe streaming that loads Mixture of Experts (MoE) layers directly from SSD to GPU — engineered by [@ericjlake](https://github.com/ericjlake), achieving **10x speedup** (0.58 → 5.91 tok/s) on 122B+ models with only ~10 GB resident memory. Uses cross-projection batching, concurrent pread (QD=24), asyncEval pipeline, and runtime top-k expert selection.
@@ -610,7 +611,7 @@ python3 tests/run_4models_benchmark.py
 | `/v1/models` | GET | List available models |
 | `/v1/chat/completions` | POST | Chat completions (LLM and VLM support, multi-turn, system prompts) |
 | `/v1/vision/capabilities` | GET | Segmentation models, availability, and input limits |
-| `/v1/vision/segment` | POST | SAM 2.1 segmentation from a bounding box in original-image pixels |
+| `/v1/vision/segment` | POST | Single-image segmentation from a SAM 2.1 box prompt or a SAM 3 text prompt |
 
 ## 💻 Usage Examples
 
@@ -672,6 +673,21 @@ curl -fsS http://127.0.0.1:5413/v1/vision/capabilities
 
 Submit an upright JPEG and an original-pixel `xyxy` box to `/v1/vision/segment`. The response includes an original-size binary PNG mask, its bounding box, and the model revision. [Aegis integration and request fields](docs/AEGIS_INTEGRATION.md#sam-21-for-datasets)
 
+### SAM 3 text image segmentation
+
+Build the `sam3-server` target at the tested [sam3.cpp revision](https://github.com/PABannier/sam3.cpp/tree/f7ff7d03b912ecbaec51c3c109372e2968044ae7) and provide the [pinned `sam3-q4_0.ggml` weights](https://huggingface.co/PABannier/sam3.cpp/blob/a3892b63b918e872671322e116982a8910f0ffb7/sam3-q4_0.ggml). Start the server separately on the same Mac. The weights stay in the `sam3-server` process.
+
+```bash
+# Run from the pinned sam3.cpp checkout.
+git submodule update --init --recursive
+cmake -S . -B build
+cmake --build build --target sam3-server -j
+./build/examples/sam3-server -m /path/to/sam3-q4_0.ggml \
+  --host 127.0.0.1 --port 8080 --gpu --slots 1 --no-webui
+```
+
+When starting SwiftLM, add `--sam3-server-url http://127.0.0.1:8080` to the usual options, or set `SWIFTLM_SAM3_SERVER_URL`. The flag takes precedence. Query `/v1/vision/capabilities` for `sam3` with `available: true`, then send a single upright JPEG and `prompt: {"type":"text","text":"mug"}` to `/v1/vision/segment`. The response contains up to eight scored candidate masks in original-image coordinates. [Aegis request and response fields](docs/AEGIS_INTEGRATION.md#sam-3-text-prompts-for-datasets)
+
 
 ## ⚙️ CLI Options
 
@@ -682,6 +698,7 @@ Submit an upright JPEG and an original-pixel `xyxy` box to `/v1/vision/segment`.
 | `--host` | `127.0.0.1` | Host to bind |
 | `--vision` | `false` | Enable VLM (vision-language model) mode for image inputs |
 | `--sam2-model-dir` | `SWIFTLM_SAM2_MODEL_DIR` if set | Directory containing the three pinned Apple SAM 2.1 Tiny Core ML packages |
+| `--sam3-server-url` | `SWIFTLM_SAM3_SERVER_URL` if set | HTTP origin of the local `sam3-server` with the `sam3-q4_0` model, such as `http://127.0.0.1:8080` |
 | `--audio` | `false` | Enable ALM (audio-language model) mode for audio inputs |
 | `--no-vision` | `false` | Load a vision-capable checkpoint as a text-only LLM, skipping VLM auto-detection. Text-only workloads (coding agents) then get the prompt cache, which is still skipped for many VLM-loaded models (text-only requests on Gemma 4 and Qwen3.5/3.6 are already cached, so the flag is unnecessary there). Mutually exclusive with `--vision` |
 | `--max-tokens` | `2048` | Max tokens limit per generation |

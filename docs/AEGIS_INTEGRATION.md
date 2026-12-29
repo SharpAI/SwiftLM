@@ -150,7 +150,7 @@ Due to SSD streaming, TTFT is higher than a fully in-memory model. This is **exp
 | `/v1/chat/completions` | `POST` | Chat completions — streaming and non-streaming |
 | `/v1/completions` | `POST` | Legacy text completions |
 | `/v1/vision/capabilities` | `GET` | Segmentation availability and input limits |
-| `/v1/vision/segment` | `POST` | SAM 2.1 image segmentation from a pixel box |
+| `/v1/vision/segment` | `POST` | Single-image segmentation from a SAM 2.1 pixel box or SAM 3 text prompt |
 | `/metrics` | `GET` | Prometheus-compatible metrics |
 
 ### SAM 2.1 for Datasets
@@ -162,6 +162,16 @@ After the ready event, query `/v1/vision/capabilities` at the sidecar's resolved
 Send `application/json` to `/v1/vision/segment` with `frame_id`, `model: "sam2.1-hiera-tiny"`, `image: {mime_type, width, height, base64}` and `prompt: {type: "box", xyxy}`. `image` contains the upright original JPEG and its original dimensions. `xyxy` uses half-open coordinates in original-image pixels and can contain fractional values.
 
 The response echoes the frame ID and original dimensions and identifies the backend and pinned model revision. `masks` contains one candidate with its half-open `bbox_xyxy`, `predicted_iou` and `mask: {mime_type, base64}`. The PNG is original-size, 8-bit grayscale with pixel values 0 and 255. An all-background mask returns an empty `masks` array. Aegis reviews, saves and exports any accepted annotation.
+
+### SAM 3 text prompts for Datasets
+
+Start the local `sam3-server` with `sam3-q4_0.ggml` and pass its loopback HTTP origin to SwiftLM using `--sam3-server-url` or `SWIFTLM_SAM3_SERVER_URL`. The [SwiftLM README](../README.md#sam-3-text-image-segmentation) lists the tested server and model revisions. For a configured backend, `GET /v1/vision/capabilities` includes `sam3` with `modes: ["image"]` and `prompt_types: ["text"]`. Aegis enables text prompts when `available` is true.
+
+POST to `/v1/vision/segment` with `model: "sam3"`, the `frame_id`, and the same original JPEG fields as SAM 2.1. Set `prompt` to `{"type":"text","text":"mug"}`. The capability reports the image size and text limits. The request uses the usual SwiftLM Bearer API key when configured.
+
+The response echoes the frame ID and original dimensions, with `backend: "sam3.cpp"` and `model_version: "sam3-q4_0"`. `masks` contains zero to eight candidates in descending detection score. Each candidate has a 1-based `candidate_id` scoped to this response, a `score`, a half-open `bbox_xyxy` in the original image, and `mask: {mime_type, base64}` for an original-size binary PNG. Aegis can show all returned candidates and let the reviewer choose one. An empty list means no candidate was found.
+
+SwiftLM returns `429 segmentation_busy` while a text segmentation request is running or the backend reports that all slots are busy. This can include a native inference that continued after the client canceled. `503 segmentation_unavailable` indicates an unavailable backend. `502 invalid_backend_response` indicates unrecognized backend data or a backend detection response larger than 64 MiB.
 
 ### Health Check
 

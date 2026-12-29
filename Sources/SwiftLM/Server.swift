@@ -645,6 +645,9 @@ struct MLXServer: AsyncParsableCommand {
     @Option(name: .customLong("sam2-model-dir"), help: "Directory containing Apple's SAM 2.1 Tiny Core ML packages. Falls back to SWIFTLM_SAM2_MODEL_DIR.")
     var sam2ModelDir: String?
 
+    @Option(name: .customLong("sam3-server-url"), help: "Loopback sam3.cpp server URL. Falls back to SWIFTLM_SAM3_SERVER_URL.")
+    var sam3ServerURL: String?
+
     @Flag(name: .long, help: "Load a vision-capable checkpoint as a text-only LLM, skipping VLM auto-detection. Text-only workloads then get the prompt cache, which is still skipped for many VLM-loaded models (text-only requests on Gemma 4 and Qwen3.5/3.6 are cached)")
     var noVision: Bool = false
 
@@ -711,6 +714,9 @@ struct MLXServer: AsyncParsableCommand {
         }
         if vision && noVision {
             throw ValidationError("--vision and --no-vision are mutually exclusive.")
+        }
+        if let sam3ServerURL, SAM3TextBackend(serverURL: sam3ServerURL) == nil {
+            throw ValidationError("--sam3-server-url must be a loopback origin such as http://127.0.0.1:8081.")
         }
     }
 
@@ -1524,7 +1530,9 @@ struct MLXServer: AsyncParsableCommand {
 
         let sam2Path = sam2ModelDir ?? ProcessInfo.processInfo.environment["SWIFTLM_SAM2_MODEL_DIR"]
         let sam2Directory = sam2Path.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
-        VisionSegmentation.register(on: router, service: VisionSegmentationService(modelDirectory: sam2Directory))
+        let sam3URL = sam3ServerURL ?? ProcessInfo.processInfo.environment["SWIFTLM_SAM3_SERVER_URL"]
+        let sam3Service = sam3URL.flatMap { SAM3TextService(serverURL: $0) }
+        VisionSegmentation.register(on: router, service: VisionSegmentationService(modelDirectory: sam2Directory), sam3Service: sam3Service)
 
         // Health (enhanced v3 with memory + stats + partition plan)
         let isSSDStream = self.streamExperts  // capture before escaping closure

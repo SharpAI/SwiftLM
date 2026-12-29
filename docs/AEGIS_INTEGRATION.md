@@ -151,6 +151,7 @@ Due to SSD streaming, TTFT is higher than a fully in-memory model. This is **exp
 | `/v1/completions` | `POST` | Legacy text completions |
 | `/v1/vision/capabilities` | `GET` | Segmentation availability and input limits |
 | `/v1/vision/segment` | `POST` | Single-image segmentation from a SAM 2.1 pixel box or SAM 3 text prompt |
+| `/v1/vision/track` | `POST` | SAM 3 mask propagation from a confirmed keyframe over an inclusive range |
 | `/metrics` | `GET` | Prometheus-compatible metrics |
 
 ### SAM 2.1 for Datasets
@@ -171,7 +172,27 @@ POST to `/v1/vision/segment` with `model: "sam3"`, the `frame_id`, and the same 
 
 The response echoes the frame ID and original dimensions, with `backend: "sam3.cpp"` and `model_version: "sam3-q4_0"`. `masks` contains zero to eight candidates in descending detection score. Each candidate has a 1-based `candidate_id` scoped to this response, a `score`, a half-open `bbox_xyxy` in the original image, and `mask: {mime_type, base64}` for an original-size binary PNG. Aegis can show all returned candidates and let the reviewer choose one. An empty list means no candidate was found.
 
-SwiftLM returns `429 segmentation_busy` while a text segmentation request is running or the backend reports that all slots are busy. This can include a native inference that continued after the client canceled. `503 segmentation_unavailable` indicates an unavailable backend. `502 invalid_backend_response` indicates unrecognized backend data or a backend detection response larger than 64 MiB.
+SwiftLM returns `429 segmentation_busy` while a SAM 3 request is running or the backend reports that all slots are busy. This can include a native inference that continued after the client canceled. `503 segmentation_unavailable` indicates an unavailable backend. `502 invalid_backend_response` indicates unrecognized backend data or a backend detection response larger than 64 MiB.
+
+### SAM 3 video tracking for Datasets
+
+Use the same local `sam3-server` and SwiftLM launch options as for text segmentation. Enable video tracking when the `sam3` entry from `GET /v1/vision/capabilities` has `available: true` and `video_tracking.endpoint: "/v1/vision/track"`. The request uses the usual Bearer API key when configured.
+
+Send JSON to `POST /v1/vision/track` with `model: "sam3"`, the application's `track_id`, inclusive `start_frame` and `end_frame`, and `keyframe: {frame_index, bbox_xyxy}`. The keyframe index must equal `start_frame`. The human-confirmed box uses half-open coordinates in original-image pixels and may include fractional values. Supply `frames` in order, with one `{frame_index, image: {mime_type, width, height, base64}}` per index in the range, including the keyframe. Every frame must be an upright original JPEG with the same dimensions. Frame indices are nonnegative.
+
+The `video_tracking` capability reports `direction: "forward"`, up to 16 frames, 8 MiB of JPEG bytes and 4,194,304 pixels per frame, 16,777,216 total pixels, and a 32 MiB JSON body limit. A `track_id` must be nonempty and fit in 128 UTF-8 bytes.
+
+The response echoes the application track ID, the requested interval, the model, `backend: "sam3.cpp"` and `model_version: "sam3-q4_0"`. Each item in `frames` has the original `frame_index`, `width`, `height` and a `status`.
+
+| Status | Output | Review behavior |
+|---|---|---|
+| `confirmed_keyframe` | Human-confirmed `bbox_xyxy` | Keep the human annotation. |
+| `needs_review` | Half-open original-pixel `bbox_xyxy` and `mask: {mime_type, base64}` | Show the original-size binary PNG for explicit review. |
+| `not_detected` | Frame index and dimensions | Leave the frame for review. The target may need a new confirmed box. |
+
+To recompute frames 8 through 11, send exactly frames 8–11 and the new confirmed box on frame 8 under the same application `track_id`. Each propagation request starts a fresh native tracker and uses the instance seeded by that box. A keyframe-only request to a configured SwiftLM service validates the JPEG and echoes the confirmed frame locally. Aegis owns the track ID and decides whether to apply any proposed frame changes within the interval. Keep the frames outside it and any saved annotations intact until the reviewer applies a change. Invalid input returns 400, requests beyond the limits return 413, and the SAM 3 busy and backend errors follow the text segmentation route above.
+
+If the client disconnects, SwiftLM stops submitting frames and requests session cleanup. A native frame already in progress can finish while the server handles cleanup.
 
 ### Health Check
 

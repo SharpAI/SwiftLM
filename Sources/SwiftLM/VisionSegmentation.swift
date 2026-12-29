@@ -56,20 +56,24 @@ actor VisionSegmentationService {
 actor SAM3TextService {
     typealias Availability = @Sendable () async -> Bool
     typealias Inference = @Sendable (SAM3TextInput) async throws -> [SAM3TextCandidate]
+    typealias Tracking = @Sendable (SAM3VideoInput) async throws -> [SAM3VideoFrameResult]
 
     private let availability: Availability
     private let inference: Inference
+    private let tracking: Tracking?
     private var busy = false
 
-    init(availability: @escaping Availability, inference: @escaping Inference) {
+    init(availability: @escaping Availability, inference: @escaping Inference, tracking: Tracking? = nil) {
         self.availability = availability
         self.inference = inference
+        self.tracking = tracking
     }
 
     init?(serverURL: String) {
         guard let backend = SAM3TextBackend(serverURL: serverURL) else { return nil }
         availability = { await backend.isAvailable() }
         inference = { try await backend.segment($0) }
+        tracking = { try await backend.track($0) }
     }
 
     var isAvailable: Bool { get async { await availability() } }
@@ -84,6 +88,17 @@ actor SAM3TextService {
         let candidates = try await inference(input)
         try Task.checkCancellation()
         return candidates
+    }
+
+    func track(_ input: SAM3VideoInput) async throws -> [SAM3VideoFrameResult] {
+        guard let tracking else { throw SAM3TextError.unavailable }
+        guard !busy else { throw SAM3TextError.busy }
+        busy = true
+        defer { busy = false }
+        try Task.checkCancellation()
+        let frames = try await tracking(input)
+        try Task.checkCancellation()
+        return frames
     }
 }
 
@@ -144,6 +159,7 @@ enum VisionSegmentation {
     private static let imageMime = "image/jpeg"
     private static let maskMime = "image/png"
     private static let maxPromptBytes = 256
+    private static let videoLimits = VideoLimits()
     private static let limits = Limits(
         max_image_bytes: SAM21CoreML.maxImageBytes,
         max_pixels: SAM21CoreML.maxImagePixels,
@@ -161,6 +177,16 @@ enum VisionSegmentation {
         var max_prompt_bytes: Int? = nil
     }
 
+    private struct VideoLimits: Encodable, Sendable {
+        let endpoint = "/v1/vision/track"
+        let direction = "forward"
+        let max_frames = SAM3TextBackend.maxVideoFrames
+        let max_image_bytes = SAM21CoreML.maxImageBytes
+        let max_pixels = SAM3TextBackend.maxPixels
+        let max_total_pixels = SAM3TextBackend.maxVideoPixels
+        let max_json_bytes = SAM3TextBackend.maxVideoRequestBytes
+    }
+
     private struct Capabilities: Encodable {
         struct Model: Encodable {
             let available: Bool
@@ -172,6 +198,7 @@ enum VisionSegmentation {
             let image_mime_types = [imageMime]
             let mask_mime_type = maskMime
             let limits: Limits
+            let video_tracking: VideoLimits?
 
             init(available: Bool, sam3: Bool = false) {
                 self.available = available
@@ -188,6 +215,7 @@ enum VisionSegmentation {
                                          max_prompt_bytes: maxPromptBytes)
                 }
                 limits = modelLimits
+                video_tracking = sam3 ? VisionSegmentation.videoLimits : nil
             }
         }
         let version = 1
@@ -264,6 +292,45 @@ enum VisionSegmentation {
         let masks: [Candidate]
     }
 
+    private struct VideoRequest: Decodable {
+        struct Keyframe: Decodable {
+            let frame_index: Int
+            let bbox_xyxy: [Double]
+        }
+        struct Frame: Decodable {
+            let frame_index: Int
+            let image: Input.Image
+        }
+        let model: String
+        let track_id: String
+        let start_frame: Int
+        let end_frame: Int
+        let keyframe: Keyframe
+        let frames: [Frame]
+    }
+
+    private struct VideoOutput: Encodable {
+        struct Frame: Encodable {
+            struct Mask: Encodable {
+                let mime_type = maskMime
+                let base64: String
+            }
+            let frame_index: Int
+            let width: Int
+            let height: Int
+            let status: String
+            let bbox_xyxy: [Double]?
+            let mask: Mask?
+        }
+        let model = "sam3"
+        let model_version = SAM3TextBackend.modelVersion
+        let backend = "sam3.cpp"
+        let track_id: String
+        let start_frame: Int
+        let end_frame: Int
+        let frames: [Frame]
+    }
+
     static func register<Context: RequestContext>(
         on router: Router<Context>, service: VisionSegmentationService, sam3Service: SAM3TextService? = nil
     ) {
@@ -276,6 +343,12 @@ enum VisionSegmentation {
         }
         router.post("/v1/vision/segment") { request, _ -> Response in
             try await respond(to: request, service: service, sam3Service: sam3Service)
+        }
+        router.post("/v1/vision/track") { request, context -> Response in
+            let channel = (context as? ConnectionRequestContext)?.channel
+            return try await cancellingOnClientDisconnect(channel) {
+                try await respondToTrack(request, service: sam3Service)
+            }
         }
     }
 
@@ -328,6 +401,81 @@ enum VisionSegmentation {
         }
     }
 
+    private static func respondToTrack(_ request: Request, service: SAM3TextService?) async throws -> Response {
+        do {
+            let data = try await readJSON(request, maxBytes: videoLimits.max_json_bytes)
+            guard let input = try? JSONDecoder().decode(VideoRequest.self, from: data) else {
+                throw invalidVideo
+            }
+            let validated = try validateVideo(input)
+            guard let service else { throw sam3Unavailable }
+            let results = try await service.track(validated)
+            let frames = results.map { result in
+                VideoOutput.Frame(frame_index: result.frameIndex, width: result.width, height: result.height,
+                                  status: result.status, bbox_xyxy: result.boundingBox,
+                                  mask: result.png.map { .init(base64: $0.base64EncodedString()) })
+            }
+            return try json(VideoOutput(track_id: validated.trackID, start_frame: validated.startFrame,
+                                        end_frame: validated.endFrame, frames: frames))
+        } catch let failure as VisionSegmentationFailure {
+            return failure.response
+        } catch let error as SAM3TextError {
+            switch error {
+            case .unavailable: return sam3Unavailable.response
+            case .busy:
+                return VisionSegmentationFailure(.tooManyRequests, "segmentation_busy", "A SAM 3 request is already running.").response
+            case .invalidImage: return invalidImage.response
+            case .invalidResponse: return sam3BadResponse.response
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return VisionSegmentationFailure(.internalServerError, "tracking_failed", "Could not process the tracking request.").response
+        }
+    }
+
+    private static let invalidVideo = VisionSegmentationFailure(
+        .badRequest, "invalid_tracking_request", "Provide a valid forward SAM 3 tracking request."
+    )
+    private static let videoTooLarge = VisionSegmentationFailure(
+        .contentTooLarge, "tracking_too_large", "The tracking request exceeds the frame or pixel limit."
+    )
+
+    private static func validateVideo(_ input: VideoRequest) throws -> SAM3VideoInput {
+        guard input.model == "sam3", input.start_frame >= 0, input.end_frame >= input.start_frame,
+              input.keyframe.frame_index == input.start_frame else { throw invalidVideo }
+        let trackID = input.track_id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trackID.isEmpty, input.track_id.utf8.count <= SAM3TextBackend.maxVideoTrackIDBytes else { throw invalidVideo }
+        guard input.frames.count <= videoLimits.max_frames,
+              input.end_frame - input.start_frame < videoLimits.max_frames else { throw videoTooLarge }
+        guard !input.frames.isEmpty, input.end_frame - input.start_frame == input.frames.count - 1 else {
+            throw invalidVideo
+        }
+        let firstImage = input.frames[0].image
+        guard firstImage.width > 0, firstImage.height > 0 else { throw invalidImage }
+        guard firstImage.width <= videoLimits.max_pixels / firstImage.height else { throw imageTooLarge }
+        let pixels = firstImage.width * firstImage.height
+        guard input.frames.count <= videoLimits.max_total_pixels / pixels else { throw videoTooLarge }
+        let box = input.keyframe.bbox_xyxy
+        guard box.count == 4, box.allSatisfy(\.isFinite),
+              0 <= box[0], box[0] < box[2], box[2] <= Double(firstImage.width),
+              0 <= box[1], box[1] < box[3], box[3] <= Double(firstImage.height) else { throw invalidBox }
+
+        var frames: [SAM3VideoFrameInput] = []
+        frames.reserveCapacity(input.frames.count)
+        for (offset, frame) in input.frames.enumerated() {
+            guard frame.frame_index >= input.start_frame,
+                  frame.frame_index - input.start_frame == offset else { throw invalidVideo }
+            let image = frame.image
+            guard image.mime_type == imageMime, image.width == firstImage.width,
+                  image.height == firstImage.height else { throw invalidImage }
+            let jpeg = try decodeJPEG(image)
+            frames.append(.init(frameIndex: frame.frame_index, width: image.width, height: image.height, jpeg: jpeg))
+        }
+        return .init(trackID: input.track_id, startFrame: input.start_frame, endFrame: input.end_frame,
+                     keyframeBox: box, frames: frames)
+    }
+
     private static let sam3Unavailable = VisionSegmentationFailure(
         .serviceUnavailable, "segmentation_unavailable", "The SAM 3 backend is unavailable."
     )
@@ -352,6 +500,15 @@ enum VisionSegmentation {
     }
 
     private static func decode(_ request: Request) async throws -> Input {
+        let data = try await readJSON(request, maxBytes: limits.max_json_bytes)
+        do {
+            return try JSONDecoder().decode(Input.self, from: data)
+        } catch is DecodingError {
+            throw VisionSegmentationFailure(.badRequest, "invalid_request", "Provide a valid segmentation request.")
+        }
+    }
+
+    private static func readJSON(_ request: Request, maxBytes: Int) async throws -> Data {
         let contentType = request.headers[.contentType]?.split(separator: ";", maxSplits: 1).first?
             .trimmingCharacters(in: .whitespaces).lowercased()
         guard contentType == "application/json" else {
@@ -359,15 +516,11 @@ enum VisionSegmentation {
         }
         let body: ByteBuffer
         do {
-            body = try await request.body.collect(upTo: limits.max_json_bytes)
+            body = try await request.body.collect(upTo: maxBytes)
         } catch is NIOTooManyBytesError {
             throw requestTooLarge
         }
-        do {
-            return try JSONDecoder().decode(Input.self, from: Data(body.readableBytesView))
-        } catch is DecodingError {
-            throw VisionSegmentationFailure(.badRequest, "invalid_request", "Provide a valid segmentation request.")
-        }
+        return Data(body.readableBytesView)
     }
 
     private static let invalidBox = VisionSegmentationFailure(.badRequest, "invalid_box", "Provide a nonempty xyxy box within the image dimensions.")

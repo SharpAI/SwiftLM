@@ -363,7 +363,7 @@ final class SAM21CoreML {
         }
     }
 
-    private static func encodePNG(_ pixels: Data, width: Int, height: Int) throws -> Data {
+    static func encodePNG(_ pixels: Data, width: Int, height: Int) throws -> Data {
         let result = NSMutableData()
         guard let provider = CGDataProvider(data: pixels as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,

@@ -48,7 +48,7 @@ final class SAM21CoreML {
         }
     }
 
-    private struct ModelFile {
+    struct ModelFile {
         let length: Int
         let sha256: String
 
@@ -252,7 +252,7 @@ final class SAM21CoreML {
         return features
     }
 
-    private static func readJPEG(_ jpeg: Data, width: Int, height: Int) throws -> CGImage {
+    static func readJPEG(_ jpeg: Data, width: Int, height: Int) throws -> CGImage {
         // ImageIO can decode partial JPEGs and report a complete source. Aegis
         // sends a single JPEG file, including its end-of-image marker.
         guard jpeg.starts(with: [0xff, 0xd8]), jpeg.suffix(2).elementsEqual([0xff, 0xd9]) else {
@@ -290,7 +290,7 @@ final class SAM21CoreML {
         return value
     }
 
-    private static func makeMask(from decoded: MLFeatureProvider, width: Int, height: Int) throws -> SAM21CoreMLMask? {
+    static func makeMask(from decoded: MLFeatureProvider, width: Int, height: Int) throws -> SAM21CoreMLMask? {
         guard let masks = decoded.featureValue(for: "low_res_masks")?.multiArrayValue,
               let scores = decoded.featureValue(for: "scores")?.multiArrayValue else {
             throw SAM21CoreMLError.inferenceFailed

@@ -135,6 +135,7 @@ let package = Package(
             name: "SwiftLMTests",
             dependencies: [
                 "SwiftLM", "MLXInferenceCore", "DFlash",
+                .product(name: "HummingbirdTesting", package: "hummingbird"),
                 .product(name: "MLXRandom", package: "mlx-swift"),
             ]
         )

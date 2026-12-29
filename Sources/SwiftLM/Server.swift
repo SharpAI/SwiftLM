@@ -3,6 +3,8 @@
 // Endpoints:
 //   GET  /health                    → { "status": "ok", "model": "<id>" }
 //   GET  /v1/models                 → OpenAI-style model list
+//   GET  /v1/vision/capabilities    → Single-frame segmentation capability
+//   POST /v1/vision/segment         → SAM 2.1 box-prompted image segmentation
 //   POST /v1/chat/completions       → OpenAI Chat Completions (streaming + non-streaming)
 //   POST /v1/completions            → OpenAI Text Completions (streaming + non-streaming)
 //
@@ -515,6 +517,8 @@ func emitEvent(_ payload: [String: Any], preface: String? = nil) {
 /// non-zero status for a clean stop. Nothing needs those destructors at this
 /// point; stdout/stderr are flushed so the exiting event and logs are not lost.
 func exitAfterShutdownRequest() -> Never {
+    // The process exit skips Swift deinitializers, including the SAM model owner.
+    SAM21CoreML.cleanupForShutdown()
     fflush(stdout)
     fflush(stderr)
     Darwin._exit(0)
@@ -637,6 +641,9 @@ struct MLXServer: AsyncParsableCommand {
 
     @Flag(name: .long, help: "Enable VLM (vision-language model) mode for image inputs")
     var vision: Bool = false
+
+    @Option(name: .customLong("sam2-model-dir"), help: "Directory containing Apple's SAM 2.1 Tiny Core ML packages. Falls back to SWIFTLM_SAM2_MODEL_DIR.")
+    var sam2ModelDir: String?
 
     @Flag(name: .long, help: "Load a vision-capable checkpoint as a text-only LLM, skipping VLM auto-detection. Text-only workloads then get the prompt cache, which is still skipped for many VLM-loaded models (text-only requests on Gemma 4 and Qwen3.5/3.6 are cached)")
     var noVision: Bool = false
@@ -1514,6 +1521,10 @@ struct MLXServer: AsyncParsableCommand {
         if let key = apiKeyValue {
             router.add(middleware: ApiKeyMiddleware(apiKey: key))
         }
+
+        let sam2Path = sam2ModelDir ?? ProcessInfo.processInfo.environment["SWIFTLM_SAM2_MODEL_DIR"]
+        let sam2Directory = sam2Path.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        VisionSegmentation.register(on: router, service: VisionSegmentationService(modelDirectory: sam2Directory))
 
         // Health (enhanced v3 with memory + stats + partition plan)
         let isSSDStream = self.streamExperts  // capture before escaping closure

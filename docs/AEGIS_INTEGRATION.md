@@ -149,7 +149,19 @@ Due to SSD streaming, TTFT is higher than a fully in-memory model. This is **exp
 | `/v1/models` | `GET` | List loaded models (OpenAI format) |
 | `/v1/chat/completions` | `POST` | Chat completions — streaming and non-streaming |
 | `/v1/completions` | `POST` | Legacy text completions |
+| `/v1/vision/capabilities` | `GET` | Segmentation availability and input limits |
+| `/v1/vision/segment` | `POST` | SAM 2.1 image segmentation from a pixel box |
 | `/metrics` | `GET` | Prometheus-compatible metrics |
+
+### SAM 2.1 for Datasets
+
+Set `SWIFTLM_SAM2_MODEL_DIR` in the sidecar environment or pass `--sam2-model-dir <directory>` along with the usual launch options. The flag takes precedence. The directory holds the three `.mlpackage` bundles from the [pinned Apple SAM 2.1 Tiny FP16 release](https://huggingface.co/apple/coreml-sam2.1-tiny/tree/39ae0a8a83e5e6cd196e804bf7cccc5f8171f306). SwiftLM verifies the package files at first load.
+
+After the ready event, query `/v1/vision/capabilities` at the sidecar's resolved address. Enable the Datasets action when `segmentation` includes `sam2.1-hiera-tiny` with `available: true`. Both routes use the existing Bearer API key when configured.
+
+Send `application/json` to `/v1/vision/segment` with `frame_id`, `model: "sam2.1-hiera-tiny"`, `image: {mime_type, width, height, base64}` and `prompt: {type: "box", xyxy}`. `image` contains the upright original JPEG and its original dimensions. `xyxy` uses half-open coordinates in original-image pixels and can contain fractional values.
+
+The response echoes the frame ID and original dimensions and identifies the backend and pinned model revision. `masks` contains one candidate with its half-open `bbox_xyxy`, `predicted_iou` and `mask: {mime_type, base64}`. The PNG is original-size, 8-bit grayscale with pixel values 0 and 255. An all-background mask returns an empty `masks` array. Aegis reviews, saves and exports any accepted annotation.
 
 ### Health Check
 

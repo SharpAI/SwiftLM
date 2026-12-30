@@ -61,6 +61,61 @@ private func swiftBuddyInvalidRequest(_ message: String) -> Response {
                     body: .init(byteBuffer: ByteBuffer(string: body)))
 }
 
+/// Decode only the generation options this endpoint implements. Other OpenAI
+/// fields remain available to the existing message and compatibility handling.
+private struct SwiftBuddyGenerationOptions: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case temperature, seed
+        case topP = "top_p", topK = "top_k", minP = "min_p"
+        case maxTokens = "max_tokens", maxCompletionTokens = "max_completion_tokens"
+    }
+
+    struct InvalidField: Error {
+        let name: String
+    }
+
+    let temperature: Float?
+    let topP: Float?
+    let topK: Int?
+    let minP: Float?
+    let maxTokens: Int?
+    let maxCompletionTokens: Int?
+    let seed: Int?
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func decode<T: Decodable>(_ type: T.Type, _ key: CodingKeys) throws -> T? {
+            do { return try values.decodeIfPresent(type, forKey: key) }
+            catch { throw InvalidField(name: key.rawValue) }
+        }
+        func float(_ key: CodingKeys) throws -> Float? {
+            let value = try decode(Float.self, key)
+            if let value, !value.isFinite { throw InvalidField(name: key.rawValue) }
+            return value
+        }
+        temperature = try float(.temperature)
+        topP = try float(.topP)
+        topK = try decode(Int.self, .topK)
+        let decodedMinP = try decode(Double.self, .minP)
+        if let decodedMinP, !decodedMinP.isFinite || !(0...1).contains(decodedMinP) {
+            throw InvalidField(name: CodingKeys.minP.rawValue)
+        }
+        minP = decodedMinP.map(Float.init)
+        maxTokens = try decode(Int.self, .maxTokens)
+        maxCompletionTokens = try decode(Int.self, .maxCompletionTokens)
+        seed = try decode(Int.self, .seed)
+    }
+
+    func apply(to config: inout GenerationConfig) {
+        if let temperature { config.temperature = temperature }
+        if let topP { config.topP = topP }
+        if let topK { config.topK = topK }
+        if let minP { config.minP = minP }
+        if let limit = maxTokens ?? maxCompletionTokens { config.maxTokens = limit }
+        if let seed { config.seed = UInt64(bitPattern: Int64(seed)) }
+    }
+}
+
 private struct SwiftBuddyCORSMiddleware<Context: RequestContext>: RouterMiddleware {
     let allowedOrigin: String
 
@@ -312,9 +367,19 @@ final class ServerManager: ObservableObject {
         // ── /v1/chat/completions (OpenAI-compatible, streaming + non-streaming) ──
         router.post("/v1/chat/completions") { request, _ -> Response in
             // 1. Parse body
-            guard let bodyData = try? await request.body.collect(upTo: 4 * 1024 * 1024),
-                  let json = try? JSONSerialization.jsonObject(with: Data(buffer: bodyData)) as? [String: Any]
-            else {
+            guard let bodyData = try? await request.body.collect(upTo: 4 * 1024 * 1024) else {
+                return swiftBuddyInvalidRequest("Invalid JSON body")
+            }
+            let data = Data(buffer: bodyData)
+            let options: SwiftBuddyGenerationOptions
+            do {
+                options = try JSONDecoder().decode(SwiftBuddyGenerationOptions.self, from: data)
+            } catch let error as SwiftBuddyGenerationOptions.InvalidField {
+                return swiftBuddyInvalidRequest("Invalid value for '\(error.name)'")
+            } catch {
+                return swiftBuddyInvalidRequest("Invalid JSON body")
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return swiftBuddyInvalidRequest("Invalid JSON body")
             }
 
@@ -347,9 +412,7 @@ final class ServerManager: ObservableObject {
 
             // 3. Build request config from persisted user defaults + per-request overrides
             var reqConfig = loadConfig()
-            if let t  = json["temperature"]       as? Double { reqConfig.temperature        = Float(t) }
-            if let p  = json["top_p"]             as? Double { reqConfig.topP               = Float(p) }
-            if let mt = json["max_tokens"]        as? Int    { reqConfig.maxTokens           = mt }
+            options.apply(to: &reqConfig)
             // OpenAI frequency/presence penalties are accepted for compatibility.
             // Only the multiplicative repetition_penalty extension overrides this setting.
             if let number = json["repetition_penalty"] as? NSNumber,

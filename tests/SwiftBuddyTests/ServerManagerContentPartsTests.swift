@@ -8,6 +8,67 @@ import XCTest
 @testable import SwiftBuddy
 
 final class ServerManagerContentPartsTests: XCTestCase {
+    func testRouterAppliesGenerationOptionsInBothResponseModes() async throws {
+        let defaults = GenerationConfig(maxTokens: 123, temperature: 0.7, topP: 0.8,
+                                        topK: 17, minP: 0.12, seed: 42)
+        for stream in [false, true] {
+            let cases: [(String, Int, Float, Float, Int, Float, UInt64?)] = [
+                ("", 123, 0.7, 0.8, 17, 0.12, 42),
+                (#", "temperature":null,"top_p":null,"top_k":null,"min_p":null,"max_tokens":null,"max_completion_tokens":null,"seed":null"#, 123, 0.7, 0.8, 17, 0.12, 42),
+                (#", "temperature":0,"top_p":0,"top_k":0,"min_p":0,"max_completion_tokens":0,"seed":0"#, 0, 0, 0, 0, 0, 0),
+                (#", "min_p":1"#, 123, 0.7, 0.8, 17, 1, 42),
+                (#", "max_tokens":7,"max_completion_tokens":9,"seed":-1,"top_k":3,"min_p":0.25"#, 7, 0.7, 0.8, 3, 0.25, UInt64.max),
+                (#", "max_tokens":null,"max_completion_tokens":9,"seed":-9223372036854775808"#, 9, 0.7, 0.8, 17, 0.12, UInt64(1) << 63)
+            ]
+            for (fields, limit, temperature, topP, topK, minP, seed) in cases {
+                let recorder = GenerationRecorder()
+                let body = #"{"stream":\#(stream),"messages":[{"role":"user","content":"Hi"}]\#(fields)}"#
+                let response = try await postCompletion(body, recorder: recorder, defaults: defaults)
+                XCTAssertEqual(response.status, .ok, body)
+                let config = try XCTUnwrap(recorder.configs.first, body)
+                XCTAssertEqual(recorder.configs.count, 1, body)
+                XCTAssertEqual(config.maxTokens, limit, body)
+                XCTAssertEqual(config.temperature, temperature, accuracy: 0.0001, body)
+                XCTAssertEqual(config.topP, topP, accuracy: 0.0001, body)
+                XCTAssertEqual(config.topK, topK, body)
+                XCTAssertEqual(config.minP, minP, accuracy: 0.0001, body)
+                XCTAssertEqual(config.seed, seed, body)
+            }
+        }
+    }
+
+    func testRouterRejectsMalformedGenerationOptionsBeforeGeneration() async throws {
+        for stream in [false, true] {
+            for field in ["temperature", "top_p", "max_tokens", "max_completion_tokens", "top_k", "min_p", "seed"] {
+                let invalid = ["true", "false", #""1""#, "[]", "{}", "1e100"]
+                for value in invalid {
+                    let body = #"{"stream":\#(stream),"messages":[],"\#(field)":\#(value)}"#
+                    try await assertInvalidRequest(body, message: "Invalid value for '\(field)'")
+                }
+            }
+            for field in ["max_tokens", "max_completion_tokens", "top_k", "seed"] {
+                let body = #"{"stream":\#(stream),"messages":[],"\#(field)":1.5}"#
+                try await assertInvalidRequest(body, message: "Invalid value for '\(field)'")
+            }
+            let shadowed = #"{"stream":\#(stream),"messages":[],"max_tokens":2,"max_completion_tokens":false}"#
+            try await assertInvalidRequest(shadowed, message: "Invalid value for 'max_completion_tokens'")
+            for value in ["-0.1", "-0.00000001", "1.00000001", "1.1"] {
+                let body = #"{"stream":\#(stream),"messages":[],"min_p":\#(value)}"#
+                try await assertInvalidRequest(body, message: "Invalid value for 'min_p'")
+            }
+        }
+    }
+
+    func testRouterKeepsUnimplementedFieldsCompatible() async throws {
+        for stream in [false, true] {
+            let recorder = GenerationRecorder()
+            let body = #"{"stream":\#(stream),"messages":[],"stop":{"future":true},"tools":"ignored","response_format":7,"frequency_penalty":0.5,"presence_penalty":0.4,"repetition_penalty":true}"#
+            let response = try await postCompletion(body, recorder: recorder, repetitionPenalty: 1.27)
+            XCTAssertEqual(response.status, .ok)
+            XCTAssertEqual(try XCTUnwrap(recorder.configs.first).repetitionPenalty, 1.27, accuracy: 0.0001)
+        }
+    }
+
     func testRouterKeepsRepetitionPenaltySeparateFromOpenAIPenalties() async throws {
         let cases: [(fields: String, expected: Float)] = [
             ("", 1.27),
@@ -274,12 +335,13 @@ final class ServerManagerContentPartsTests: XCTestCase {
         recorder: GenerationRecorder,
         apiKey: String = "",
         authorization: String? = nil,
-        repetitionPenalty: Float = GenerationConfig.default.repetitionPenalty
+        repetitionPenalty: Float = GenerationConfig.default.repetitionPenalty,
+        defaults: GenerationConfig? = nil
     ) async throws -> TestResponse {
         let router = ServerManager.makeRouter(
             configuration: ServerStartupConfiguration(apiKey: apiKey),
             modelState: { (.ready(modelId: "test-model"), nil) },
-            loadConfig: { GenerationConfig(repetitionPenalty: repetitionPenalty) },
+            loadConfig: { defaults ?? GenerationConfig(repetitionPenalty: repetitionPenalty) },
             generate: { messages, config in
                 recorder.record(messages, config: config)
                 return AsyncStream { $0.finish() }
@@ -302,20 +364,24 @@ final class ServerManagerContentPartsTests: XCTestCase {
     private final class GenerationRecorder: @unchecked Sendable {
         private let lock = NSLock()
         private var recordedCalls: [[ChatMessage]] = []
-        private var recordedPenalties: [Float] = []
+        private var recordedConfigs: [GenerationConfig] = []
 
         var calls: [[ChatMessage]] {
             lock.withLock { recordedCalls }
         }
 
         var penalties: [Float] {
-            lock.withLock { recordedPenalties }
+            lock.withLock { recordedConfigs.map(\.repetitionPenalty) }
+        }
+
+        var configs: [GenerationConfig] {
+            lock.withLock { recordedConfigs }
         }
 
         func record(_ messages: [ChatMessage], config: GenerationConfig) {
             lock.withLock {
                 recordedCalls.append(messages)
-                recordedPenalties.append(config.repetitionPenalty)
+                recordedConfigs.append(config)
             }
         }
     }

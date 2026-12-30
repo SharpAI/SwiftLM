@@ -172,7 +172,7 @@ POST to `/v1/vision/segment` with `model: "sam3"`, the `frame_id`, and the same 
 
 The response echoes the frame ID and original dimensions, with `backend: "sam3.cpp"` and `model_version: "sam3-q4_0"`. `masks` contains zero to eight candidates in descending detection score. Each candidate has a 1-based `candidate_id` scoped to this response, a `score`, a half-open `bbox_xyxy` in the original image, and `mask: {mime_type, base64}` for an original-size binary PNG. Aegis can show all returned candidates and let the reviewer choose one. An empty list means no candidate was found.
 
-SwiftLM returns `429 segmentation_busy` while a SAM 3 request is running or the backend reports that all slots are busy. This can include a native inference that continued after the client canceled. `503 segmentation_unavailable` indicates an unavailable backend. `502 invalid_backend_response` indicates unrecognized backend data or a backend detection response larger than 64 MiB.
+SwiftLM returns `429 segmentation_busy` while a SAM 3 request is running or the backend reports that all slots are busy. This can include a native inference that continued after the client canceled. `503 segmentation_unavailable` indicates an unavailable backend. `502 invalid_backend_response` indicates unrecognized backend data or a backend detection response over the size limit. The limit scales with the image's pixel count (room for 48 full-size masks), with a 64 MiB minimum.
 
 ### SAM 3 video tracking for Datasets
 

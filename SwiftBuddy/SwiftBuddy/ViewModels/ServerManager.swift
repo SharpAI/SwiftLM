@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import HTTPTypes
 import Hummingbird
@@ -271,6 +272,7 @@ final class ServerManager: ObservableObject {
     nonisolated static func makeRouter(
         configuration: ServerStartupConfiguration,
         modelState: @escaping @Sendable () async -> (ModelState, String?),
+        loadConfig: @escaping @Sendable () -> GenerationConfig = { GenerationConfig.load() },
         generate: @escaping @Sendable ([ChatMessage], GenerationConfig) -> AsyncStream<GenerationToken>
     ) -> Router<BasicRequestContext> {
         let router = Router()
@@ -344,11 +346,16 @@ final class ServerManager: ObservableObject {
             }
 
             // 3. Build request config from persisted user defaults + per-request overrides
-            var reqConfig = GenerationConfig.load()
+            var reqConfig = loadConfig()
             if let t  = json["temperature"]       as? Double { reqConfig.temperature        = Float(t) }
             if let p  = json["top_p"]             as? Double { reqConfig.topP               = Float(p) }
             if let mt = json["max_tokens"]        as? Int    { reqConfig.maxTokens           = mt }
-            if let rp = json["frequency_penalty"] as? Double { reqConfig.repetitionPenalty  = Float(rp) }
+            // OpenAI frequency/presence penalties are accepted for compatibility.
+            // Only the multiplicative repetition_penalty extension overrides this setting.
+            if let number = json["repetition_penalty"] as? NSNumber,
+               CFGetTypeID(number) != CFBooleanGetTypeID() {
+                reqConfig.repetitionPenalty = number.floatValue
+            }
 
             let (state, loadedModelId) = await modelState()
             let modelId = Self.activeModelId(

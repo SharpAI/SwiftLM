@@ -288,7 +288,7 @@ final class GenerationConfigPersistenceTests: XCTestCase {
         if let t  = json["temperature"]       as? Double { cfg.temperature        = Float(t) }
         if let p  = json["top_p"]             as? Double { cfg.topP               = Float(p) }
         if let mt = json["max_tokens"]        as? Int    { cfg.maxTokens           = mt }
-        if let rp = json["frequency_penalty"] as? Double { cfg.repetitionPenalty  = Float(rp) }
+        if let rp = json["repetition_penalty"] as? Double { cfg.repetitionPenalty = Float(rp) }
         return cfg
     }
 
@@ -328,7 +328,7 @@ final class GenerationConfigPersistenceTests: XCTestCase {
             "temperature": 0.2,
             "top_p": 0.85,
             "max_tokens": 512,
-            "frequency_penalty": 1.3,
+            "repetition_penalty": 1.3,
         ]
         let result = applyOverrides(json, to: base)
         XCTAssertEqual(result.temperature,       0.2,  accuracy: 1e-4)

@@ -8,6 +8,31 @@ import XCTest
 @testable import SwiftBuddy
 
 final class ServerManagerContentPartsTests: XCTestCase {
+    func testRouterKeepsRepetitionPenaltySeparateFromOpenAIPenalties() async throws {
+        let cases: [(fields: String, expected: Float)] = [
+            ("", 1.27),
+            (#", "frequency_penalty": 0"#, 1.27),
+            (#", "frequency_penalty": 0.7, "presence_penalty": 0.4"#, 1.27),
+            (#", "repetition_penalty": true"#, 1.27),
+            (#", "repetition_penalty": false"#, 1.27),
+            (#", "repetition_penalty": 0"#, 0),
+            (#", "repetition_penalty": 1"#, 1),
+            (#", "repetition_penalty": 1.42"#, 1.42),
+            (#", "frequency_penalty": -0.5, "presence_penalty": 0.2, "repetition_penalty": 1.18"#, 1.18)
+        ]
+        for stream in [false, true] {
+            for (fields, expected) in cases {
+                let recorder = GenerationRecorder()
+                let body = #"{"stream":\#(stream),"messages":[{"role":"user","content":"Hi"}]\#(fields)}"#
+                let response = try await postCompletion(body, recorder: recorder, repetitionPenalty: 1.27)
+                XCTAssertEqual(response.status, .ok, body)
+                let penalties = recorder.penalties
+                XCTAssertEqual(penalties.count, 1, body)
+                XCTAssertEqual(try XCTUnwrap(penalties.first), expected, accuracy: 1e-4, body)
+            }
+        }
+    }
+
     func testStringContentIsUnchanged() throws {
         let content = "  First line\nSecond line  "
 
@@ -248,13 +273,15 @@ final class ServerManagerContentPartsTests: XCTestCase {
         _ body: String,
         recorder: GenerationRecorder,
         apiKey: String = "",
-        authorization: String? = nil
+        authorization: String? = nil,
+        repetitionPenalty: Float = GenerationConfig.default.repetitionPenalty
     ) async throws -> TestResponse {
         let router = ServerManager.makeRouter(
             configuration: ServerStartupConfiguration(apiKey: apiKey),
             modelState: { (.ready(modelId: "test-model"), nil) },
-            generate: { messages, _ in
-                recorder.record(messages)
+            loadConfig: { GenerationConfig(repetitionPenalty: repetitionPenalty) },
+            generate: { messages, config in
+                recorder.record(messages, config: config)
                 return AsyncStream { $0.finish() }
             }
         )
@@ -275,13 +302,21 @@ final class ServerManagerContentPartsTests: XCTestCase {
     private final class GenerationRecorder: @unchecked Sendable {
         private let lock = NSLock()
         private var recordedCalls: [[ChatMessage]] = []
+        private var recordedPenalties: [Float] = []
 
         var calls: [[ChatMessage]] {
             lock.withLock { recordedCalls }
         }
 
-        func record(_ messages: [ChatMessage]) {
-            lock.withLock { recordedCalls.append(messages) }
+        var penalties: [Float] {
+            lock.withLock { recordedPenalties }
+        }
+
+        func record(_ messages: [ChatMessage], config: GenerationConfig) {
+            lock.withLock {
+                recordedCalls.append(messages)
+                recordedPenalties.append(config.repetitionPenalty)
+            }
         }
     }
 }

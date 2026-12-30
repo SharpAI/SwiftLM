@@ -65,7 +65,7 @@ private func swiftBuddyInvalidRequest(_ message: String) -> Response {
 /// fields remain available to the existing message and compatibility handling.
 private struct SwiftBuddyGenerationOptions: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case temperature, seed
+        case temperature, seed, stop
         case topP = "top_p", topK = "top_k", minP = "min_p"
         case maxTokens = "max_tokens", maxCompletionTokens = "max_completion_tokens"
     }
@@ -81,6 +81,7 @@ private struct SwiftBuddyGenerationOptions: Decodable {
     let maxTokens: Int?
     let maxCompletionTokens: Int?
     let seed: Int?
+    let stop: [String]
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -104,6 +105,7 @@ private struct SwiftBuddyGenerationOptions: Decodable {
         maxTokens = try decode(Int.self, .maxTokens)
         maxCompletionTokens = try decode(Int.self, .maxCompletionTokens)
         seed = try decode(Int.self, .seed)
+        stop = try decode(StopSequences.self, .stop)?.values ?? []
     }
 
     func apply(to config: inout GenerationConfig) {
@@ -444,7 +446,8 @@ final class ServerManager: ObservableObject {
                     tokenStream: generate(chatMessages, reqConfig),
                     reqId: reqId,
                     created: created,
-                    escapedModelId: escapedModelId
+                    escapedModelId: escapedModelId,
+                    stopSequences: options.stop + chatStopMarkers
                 )
                 return Response(status: .ok, headers: sseHeaders,
                                 body: .init(asyncSequence: sseStream))
@@ -452,9 +455,17 @@ final class ServerManager: ObservableObject {
             } else {
                 // ── Non-streaming: collect full response ────────────
                 var fullText = ""
-                for await token in generate(chatMessages, reqConfig) {
-                    fullText += token.text
+                var matcher = StopSequenceMatcher(options.stop + chatStopMarkers)
+                let tokens = generate(chatMessages, reqConfig)
+                var iterator = tokens.makeAsyncIterator()
+                while let token = await iterator.next() {
+                    fullText += matcher.append(token.text)
+                    if matcher.matched {
+                        await Self.cancelTokenStream(tokens)
+                        break
+                    }
                 }
+                fullText += matcher.finish()
                 let body = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\(Self.jsonEscape(fullText))\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}"
                 return Response(status: .ok, headers: swiftBuddyJSONHeaders,
                                 body: .init(byteBuffer: ByteBuffer(string: body)))
@@ -587,18 +598,33 @@ final class ServerManager: ObservableObject {
         tokenStream: AsyncStream<GenerationToken>,
         reqId: String,
         created: Int,
-        escapedModelId: String
+        escapedModelId: String,
+        stopSequences: [String] = []
     ) -> AsyncStream<ByteBuffer> {
         AsyncStream<ByteBuffer> { cont in
             let task = Task {
-                for await token in tokenStream {
+                var matcher = StopSequenceMatcher(stopSequences)
+                var iterator = tokenStream.makeAsyncIterator()
+                func emit(_ text: String) -> Bool {
+                    guard !text.isEmpty else { return true }
+                    let chunk = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\(Self.jsonEscape(text))\"},\"finish_reason\":null}]}"
+                    if case .terminated = cont.yield(ByteBuffer(string: "data: \(chunk)\n\n")) { return false }
+                    return true
+                }
+                while let token = await iterator.next() {
                     guard !Task.isCancelled else { break }
-                    let chunk = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\(Self.jsonEscape(token.text))\"},\"finish_reason\":null}]}"
-                    if case .terminated = cont.yield(ByteBuffer(string: "data: \(chunk)\n\n")) {
+                    guard emit(matcher.append(token.text)) else { break }
+                    if matcher.matched {
+                        await Self.cancelTokenStream(tokenStream)
                         break
                     }
                 }
                 if !Task.isCancelled {
+                    _ = emit(matcher.finish())
+                    if matcher.matched {
+                        let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"
+                        cont.yield(ByteBuffer(string: "data: \(final)\n\n"))
+                    }
                     cont.yield(ByteBuffer(string: "data: [DONE]\n\n"))
                 }
                 cont.finish()
@@ -607,6 +633,17 @@ final class ServerManager: ObservableObject {
                 task.cancel()
             }
         }
+    }
+
+    /// Cancelling a pending AsyncStream read invokes the producer's termination
+    /// handler, which releases the engine's generation ticket. Use a separate
+    /// cancelled task so the response task can still send its final SSE events.
+    private nonisolated static func cancelTokenStream(_ stream: AsyncStream<GenerationToken>) async {
+        await Task.detached {
+            var iterator = stream.makeAsyncIterator()
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = await iterator.next()
+        }.value
     }
 
     func stop() {

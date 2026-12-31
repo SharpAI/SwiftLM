@@ -30,8 +30,24 @@ struct SAM3TextBackend: Sendable {
     static let modelVersion = "sam3-q4_0"
     static let maxPixels = 4_194_304
     static let maxCandidates = 8
+    private static let detectResponseMaskCount = 48
+    private static let base64GroupBytes = 4
+    private static let base64InputBytesPerGroup = 3
+    private static let detectResponseJSONOverhead = 1 * 1024 * 1024
+    private static let minimumDetectResponseBytes = 64 * 1024 * 1024
+    private static let maximumDetectResponseBytes = 258 * 1024 * 1024
     private let origin: URL
     private let transport: (@Sendable (URLRequest, Int) async throws -> Data)?
+
+    static func detectResponseLimit(pixelCount: Int) -> Int {
+        guard pixelCount > 0 else { return minimumDetectResponseBytes }
+        // Each detection can carry a full base64 mask, so size the read before top-8 trimming.
+        // 48 masks at maxPixels need just over 257 MiB, under the response ceiling.
+        let boundedPixelCount = min(pixelCount, maxPixels)
+        let groups = (boundedPixelCount + base64InputBytesPerGroup - 1) / base64InputBytesPerGroup
+        let responseBytes = groups * base64GroupBytes * detectResponseMaskCount + detectResponseJSONOverhead
+        return min(maximumDetectResponseBytes, max(minimumDetectResponseBytes, responseBytes))
+    }
 
     // Accept a literal loopback origin with at most one trailing slash.
     init?(serverURL: String, transport: (@Sendable (URLRequest, Int) async throws -> Data)? = nil) {
@@ -176,16 +192,17 @@ struct SAM3TextBackend: Sendable {
         if let slots = health.slots, let busy = health.slots_busy, slots > 0, busy >= slots {
             throw SAM3TextError.busy
         }
+        let count = input.width * input.height
         let body = try JSONEncoder().encode(DetectRequest(
             image_base64: input.jpeg.base64EncodedString(), text_prompt: input.text))
-        let data = try await request("detect", body: body, limit: 64 * 1024 * 1024, timeout: 120)
+        let data = try await request("detect", body: body,
+                                     limit: Self.detectResponseLimit(pixelCount: count), timeout: 120)
         guard let response = try? JSONDecoder().decode(DetectionResponse.self, from: data) else {
             throw SAM3TextError.invalidResponse
         }
         guard response.detections.allSatisfy({ $0.score.isFinite && (0...1).contains($0.score) }) else {
             throw SAM3TextError.invalidResponse
         }
-        let count = input.width * input.height
         var candidates: [SAM3TextCandidate] = []
         // Swift sorting is stable, preserving upstream order for equal scores.
         for detection in response.detections.sorted(by: { $0.score > $1.score }) {

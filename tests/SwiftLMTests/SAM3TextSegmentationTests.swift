@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import HTTPTypes
 import ImageIO
 import Hummingbird
@@ -190,6 +191,21 @@ final class SAM3TextSegmentationTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.body.readableBytesView)) as? [String: Any])
     }
 
+    private func makeJPEG(width: Int, height: Int) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height,
+                                              bitsPerComponent: 8, bytesPerRow: width,
+                                              space: colorSpace, bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        context.setFillColor(gray: 0.5, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try XCTUnwrap(context.makeImage())
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return data as Data
+    }
+
     private actor Availability {
         private(set) var available = false
         func enable() { available = true }
@@ -246,6 +262,42 @@ extension SAM3TextSegmentationTests {
         XCTAssertEqual(body["text_prompt"] as? String, "mug")
         XCTAssertEqual(body["score_threshold"] as? Double, 0.3)
         XCTAssertEqual(body["nms_threshold"] as? Double, 0.5)
+    }
+
+    func testDetectResponseLimitCoversBase64MasksAndStaysWithinBounds() {
+        let mib = 1024 * 1024
+        let floor = 64 * mib
+        let ceiling = 258 * mib
+        XCTAssertEqual(SAM3TextBackend.detectResponseLimit(pixelCount: 8 * 4), floor)
+
+        let pixelCount = 1920 * 1080
+        let limit = SAM3TextBackend.detectResponseLimit(pixelCount: pixelCount)
+        let maskBytes = ((pixelCount + 2) / 3) * 4
+        XCTAssertGreaterThan(limit, floor)
+        XCTAssertEqual(limit, 48 * maskBytes + mib)
+        XCTAssertLessThan(limit, ceiling)
+        let largestMaskBytes = ((SAM3TextBackend.maxPixels + 2) / 3) * 4
+        let largest = SAM3TextBackend.detectResponseLimit(pixelCount: SAM3TextBackend.maxPixels)
+        XCTAssertEqual(largest, 48 * largestMaskBytes + mib)
+        XCTAssertLessThanOrEqual(largest, ceiling)
+        XCTAssertEqual(SAM3TextBackend.detectResponseLimit(pixelCount: Int.max), largest)
+    }
+
+    func testSegmentPassesPixelScaledResponseLimitToDetectTransport() async throws {
+        let width = 1024
+        let height = 1010
+        let jpeg = try makeJPEG(width: width, height: height)
+        let transport = try makeFakeSAM3Transport(detections: [])
+        let backend = try XCTUnwrap(SAM3TextBackend(serverURL: "http://127.0.0.1:1234",
+                                                    transport: { try await transport.respond($0, limit: $1) }))
+
+        let candidates = try await backend.segment(
+            SAM3TextInput(jpeg: jpeg, width: width, height: height, text: "mug"))
+
+        XCTAssertTrue(candidates.isEmpty)
+        let detectLimit = await transport.detectLimit
+        XCTAssertEqual(detectLimit, SAM3TextBackend.detectResponseLimit(pixelCount: width * height))
+        XCTAssertGreaterThan(detectLimit ?? 0, 64 * 1024 * 1024)
     }
 
     func testBackendRejectsWrongHealthAndMalformedMasks() async throws {
@@ -356,6 +408,7 @@ private actor FakeSAM3Transport {
     private let health: Data
     private let detections: Data
     private(set) var requests: [URLRequest] = []
+    private(set) var detectLimit: Int?
 
     init(health: Data, detections: Data) {
         self.health = health
@@ -367,7 +420,9 @@ private actor FakeSAM3Transport {
         XCTAssertGreaterThan(limit, 0)
         switch request.url?.path {
         case "/health": return health
-        case "/detect": return detections
+        case "/detect":
+            detectLimit = limit
+            return detections
         default: throw SAM3TextError.invalidResponse
         }
     }

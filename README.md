@@ -372,6 +372,8 @@ Model: [`Thump604/DeepSeek-V4-Flash-MLX-Q3-mixed-gs128-affine`](https://huggingf
 | **Qwen3-VL / Qwen3.5-VL** | `Qwen3-VL-*`, `Qwen3.5-VL-*` | Dynamic resolution with native RoPE |
 | **Qwen2-VL / Qwen2.5-VL** | `Qwen2-VL-2B/7B`, `Qwen2.5-VL-*` | Real-time positional bounding + Metal image scaling |
 | **LFM2-VL** | `LFM2-VL-1.6B` | Liquid AI multimodal |
+| **LFM3-VL** | `LFM3-VL-2B` | Liquid AI multimodal |
+| **MiniCPM-V 4.7** | `MiniCPM-V-4.7-1B` | Images only, no video |
 | **Pixtral** | `pixtral-12b` | Mistral vision model |
 | **PaliGemma** | `paligemma-*` | Google vision-language |
 | **Idefics 3** | `Idefics3-*` | HuggingFace multimodal |

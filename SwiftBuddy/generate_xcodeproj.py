@@ -440,7 +440,7 @@ def pbxproj():
 \t\t\trepositoryURL = "https://github.com/huggingface/swift-transformers";
 \t\t\trequirement = {{
 \t\t\t\tkind = upToNextMinorVersion;
-\t\t\t\tminimumVersion = 1.2.0;
+\t\t\t\tminimumVersion = 1.4.0;
 \t\t\t}};
 \t\t}};
 \t\t{PKG_HUMMINGBIRD} /* XCRemoteSwiftPackageReference "hummingbird" */ = {{

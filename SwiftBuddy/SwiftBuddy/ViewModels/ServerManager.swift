@@ -1,4 +1,3 @@
-import CoreFoundation
 import Foundation
 import HTTPTypes
 import Hummingbird
@@ -474,7 +473,6 @@ final class ServerManager: ObservableObject {
             // 3. Build request config from persisted user defaults + per-request overrides
             var reqConfig = loadConfig()
             options.apply(to: &reqConfig)
-            // OpenAI frequency/presence penalties remain separate from repetition_penalty.
 
             let (state, loadedModelId) = await modelState()
             let modelId = Self.activeModelId(

@@ -110,8 +110,12 @@ public enum JSONModeSupport {
             return (first, rest, false)
         }
         func plainProse(_ value: Substring) -> Bool {
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && validJSON(trimmed) { return false }
+            // A separate JSON line is another candidate, even when prose surrounds it.
+            for line in value.split(whereSeparator: \.isNewline) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let first = trimmed.first, "\"-0123456789tfn{[".contains(first),
+                   validJSON(trimmed) { return false }
+            }
             // Permit prose placeholders such as "{you}", but not another JSON value.
             let prose = String(value).replacingOccurrences(
                 of: #"\{[A-Za-z_][A-Za-z0-9_]*\}"#, with: "", options: .regularExpression)
@@ -120,11 +124,24 @@ public enum JSONModeSupport {
         func afterClosingFences(_ value: Substring) -> Substring? {
             var rest = value
             var found = false
+            var before = value.startIndex
+            while before > s.startIndex {
+                let previous = s.index(before: before)
+                if s[previous].isNewline { break }
+                guard s[previous].isWhitespace else { break }
+                before = previous
+            }
+            let standalone = before == s.startIndex || s[s.index(before: before)].isNewline
             while rest.hasPrefix("```") {
                 found = true
                 rest = rest.dropFirst(3)
                 guard rest.isEmpty || rest.first?.isWhitespace == true || rest.hasPrefix("```") else {
                     return nil
+                }
+                if standalone {
+                    let sameLine = rest.drop(while: { $0.isWhitespace && !$0.isNewline })
+                    guard sameLine.isEmpty || sameLine.first?.isNewline == true ||
+                            sameLine.hasPrefix("```") else { return nil }
                 }
                 rest = rest.drop(while: \.isWhitespace)
             }

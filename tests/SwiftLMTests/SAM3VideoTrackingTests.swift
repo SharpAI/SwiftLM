@@ -214,7 +214,8 @@ final class SAM3VideoTrackingTests: XCTestCase {
             if request.url?.path == "/track/frame" {
                 entered.continuation.yield(())
                 entered.continuation.finish()
-                try await Task.sleep(for: .seconds(30))
+                // nanoseconds: Task.sleep(for:) aborts Release builds on Swift 6.2.4 (see #256).
+                try await Task.sleep(nanoseconds: 30_000_000_000)
             }
             return response
         }))
@@ -319,7 +320,8 @@ final class SAM3VideoTrackingTests: XCTestCase {
         let service = SAM3TextService(availability: { true }, inference: { _ in [] }, tracking: { _ in
             entered.fulfill()
             do {
-                try await Task.sleep(for: .seconds(30))
+                // nanoseconds: Task.sleep(for:) aborts Release builds on Swift 6.2.4 (see #256).
+                try await Task.sleep(nanoseconds: 30_000_000_000)
                 XCTFail("Tracking was not cancelled")
             } catch is CancellationError {
                 cancelled.fulfill()

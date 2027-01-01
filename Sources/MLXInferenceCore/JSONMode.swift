@@ -34,7 +34,7 @@ public enum JSONModeSupport {
 
     /// Cleans a non-streaming JSON-mode reply. A leading fence can also wrap an
     /// unfinished container when generation stops at the token limit.
-    public static func cleanJSONModeResponse(_ text: String) -> String {
+    public static func cleanJSONModeResponse(_ text: String, truncated: Bool = false) -> String {
         let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !s.contains("`") { return dropLeadingHallucinatedObject(s) }
 
@@ -72,16 +72,28 @@ public enum JSONModeSupport {
         }
         // A truncated container must still have matching delimiters so far. Reject
         // fences outside strings and raw newlines inside strings as ambiguous.
-        func unfinishedContainer(_ value: Substring) -> Bool {
+        func unfinishedContainer(_ value: String) -> Bool {
             guard value.first == "{" || value.first == "[" else { return false }
             var stack: [Unicode.Scalar] = []
             var inString = false
             var escaped = false
-            for ch in value.unicodeScalars {
+            var hexRemaining = 0
+            let scalars = Array(value.unicodeScalars)
+            var index = 0
+            while index < scalars.count {
+                let ch = scalars[index]
+                defer { index += 1 }
                 if inString {
                     if ch.value < 0x20 { return false }
-                    if escaped { escaped = false }
-                    else if ch == "\\" { escaped = true }
+                    if hexRemaining > 0 {
+                        guard (48...57).contains(ch.value) || (65...70).contains(ch.value) ||
+                                (97...102).contains(ch.value) else { return false }
+                        hexRemaining -= 1
+                    } else if escaped {
+                        guard "\"\\/bfnrtu".unicodeScalars.contains(ch) else { return false }
+                        if ch == "u" { hexRemaining = 4 }
+                        escaped = false
+                    } else if ch == "\\" { escaped = true }
                     else if ch == "\"" { inString = false }
                 } else {
                     switch ch {
@@ -91,7 +103,22 @@ public enum JSONModeSupport {
                     case "[": stack.append("]")
                     case "}", "]":
                         guard stack.popLast() == ch, !stack.isEmpty else { return false }
-                    default: break
+                    default:
+                        if CharacterSet.letters.contains(ch) && ch != "e" && ch != "E" {
+                            let start = index
+                            while index < scalars.count && CharacterSet.letters.contains(scalars[index]) {
+                                index += 1
+                            }
+                            let word = scalars[start..<index].map { String($0) }.joined()
+                            let atEnd = index == scalars.count
+                            guard ["true", "false", "null"].contains(where: {
+                                atEnd ? $0.hasPrefix(word) : $0 == word
+                            }) else { return false }
+                            index -= 1
+                        } else if !("0123456789-+.eE,:".unicodeScalars.contains(ch) ||
+                                    ch.properties.isWhitespace) {
+                            return false
+                        }
                     }
                 }
             }
@@ -206,9 +233,10 @@ public enum JSONModeSupport {
                 if rest.isEmpty && opening.lowerBound == s.startIndex { return payload }
             }
             // Only a fence at the start may be removed without a complete value.
-            if opening.lowerBound == s.startIndex && unfinishedContainer(body) {
+            if truncated && opening.lowerBound == s.startIndex {
                 let trailingWhitespace = text.reversed().prefix(while: \.isWhitespace).reversed()
-                return String(body) + String(trailingWhitespace)
+                let payload = String(body) + String(trailingWhitespace)
+                if unfinishedContainer(payload) { return payload }
             }
         }
         // A template may have consumed the opening fence.

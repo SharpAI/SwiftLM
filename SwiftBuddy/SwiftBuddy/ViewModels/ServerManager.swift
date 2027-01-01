@@ -344,7 +344,8 @@ final class ServerManager: ObservableObject {
         configuration: ServerStartupConfiguration,
         modelState: @escaping @Sendable () async -> (ModelState, String?),
         loadConfig: @escaping @Sendable () -> GenerationConfig = { GenerationConfig.load() },
-        generate: @escaping @Sendable ([ChatMessage], GenerationConfig) -> AsyncStream<GenerationToken>
+        generate: @escaping @Sendable ([ChatMessage], GenerationConfig) -> AsyncStream<GenerationToken>,
+        generateWithTools: (@Sendable ([ChatMessage], GenerationConfig, [[String: any Sendable]]?, BuddyThinkingRequest) -> AsyncStream<GenerationToken>)? = nil
     ) -> Router<BasicRequestContext> {
         let router = Router()
 
@@ -400,6 +401,17 @@ final class ServerManager: ObservableObject {
                 return swiftBuddyInvalidRequest("Invalid JSON body")
             }
 
+            let tools: [[String: any Sendable]]?
+            let allowedToolCalls: Set<String>?
+            let thinking: BuddyThinkingRequest
+            do {
+                let toolOptions = try JSONDecoder().decode(BuddyToolOptions.self, from: data)
+                tools = try toolOptions.selectedTools()
+                allowedToolCalls = toolOptions.allowedToolCalls
+                thinking = toolOptions.thinking
+            } catch {
+                return swiftBuddyInvalidRequest("Invalid tools or tool_choice")
+            }
             let streamRequested = json["stream"] as? Bool ?? false
 
             // 2. Map messages
@@ -411,20 +423,31 @@ final class ServerManager: ObservableObject {
                 guard let message = value as? [String: Any] else {
                     return swiftBuddyInvalidRequest("Message at index \(index) must be an object")
                 }
-                let role = message["role"] as? String ?? "user"
+                guard let role = message["role"] as? String else {
+                    return swiftBuddyInvalidRequest("Invalid role in message at index \(index)")
+                }
                 let content: String
                 do {
                     content = try Self.parseContent(message["content"], messageIndex: index)
                 } catch {
                     return swiftBuddyInvalidRequest(error.localizedDescription)
                 }
-                switch role {
-                case "system", "developer": chatMessages.append(.system(content))
-                case "assistant":           chatMessages.append(.assistant(content))
-                case "tool":                chatMessages.append(.tool(content))
-                case "user":                chatMessages.append(.user(content))
-                default:                    chatMessages.append(.user(content))
+                let metadata: BuddyHistoryMetadata
+                do {
+                    metadata = try JSONDecoder().decode(BuddyHistoryMetadata.self, from: JSONSerialization.data(withJSONObject: message)
+                    )
+                } catch {
+                    return swiftBuddyInvalidRequest("Invalid tool metadata in message at index \(index)")
                 }
+                let canonical: ChatMessage.Role
+                switch role {
+                case "system", "developer": canonical = .system
+                case "assistant": canonical = .assistant
+                case "tool": canonical = .tool
+                default: canonical = .user
+                }
+                chatMessages.append(ChatMessage(role: canonical, content: content,
+                    toolCalls: metadata.tool_calls, toolCallID: metadata.tool_call_id, name: metadata.name))
             }
             let jsonMode = options.responseFormat?.type == "json_object"
             if jsonMode {
@@ -458,6 +481,15 @@ final class ServerManager: ObservableObject {
             // JSON strings, but quotes/control chars in custom model names would break.
             let escapedModelId = swiftBuddyJSONString(modelId)
 
+            let structured = json["tools"] != nil || json["tool_choice"] != nil || chatMessages.contains {
+                $0.role == .tool || $0.toolCalls != nil || $0.toolCallID != nil || $0.name != nil
+            }
+            let tokens: AsyncStream<GenerationToken>
+            if structured, let generateWithTools {
+                tokens = generateWithTools(chatMessages, reqConfig, tools, thinking)
+            } else {
+                tokens = generate(chatMessages, reqConfig)
+            }
             if streamRequested {
                 // ── SSE streaming ───────────────────────────────────
                 var sseHeaders = HTTPFields()
@@ -466,12 +498,14 @@ final class ServerManager: ObservableObject {
                 sseHeaders.append(HTTPField(name: HTTPField.Name("X-Accel-Buffering")!, value: "no"))
 
                 let sseStream = Self.makeSSEStream(
-                    tokenStream: generate(chatMessages, reqConfig),
+                    tokenStream: tokens,
                     reqId: reqId,
                     created: created,
                     escapedModelId: escapedModelId,
                     stopSequences: options.stop + chatStopMarkers,
-                    jsonMode: jsonMode
+                    jsonMode: jsonMode,
+                    allowedToolCalls: allowedToolCalls,
+                    includeAssistantRole: structured
                 )
                 return Response(status: .ok, headers: sseHeaders,
                                 body: .init(asyncSequence: sseStream))
@@ -480,9 +514,18 @@ final class ServerManager: ObservableObject {
                 // ── Non-streaming: collect full response ────────────
                 var fullText = ""
                 var matcher = StopSequenceMatcher(options.stop + chatStopMarkers)
-                let tokens = generate(chatMessages, reqConfig)
+                var calls: [BuddyToolCall] = []
+                var length = false
                 var iterator = tokens.makeAsyncIterator()
                 while let token = await iterator.next() {
+                    if token.finishReason == .length { length = true; continue }
+                    if let call = token.toolCall {
+                        guard allowedToolCalls?.contains(call.function.name) != false else { continue }
+                        fullText += matcher.finish()
+                        matcher = StopSequenceMatcher(options.stop + chatStopMarkers)
+                        calls.append(call)
+                        continue
+                    }
                     fullText += matcher.append(token.text)
                     if matcher.matched {
                         await Self.cancelTokenStream(tokens)
@@ -491,9 +534,13 @@ final class ServerManager: ObservableObject {
                 }
                 fullText += matcher.finish()
                 if jsonMode { fullText = JSONModeSupport.cleanJSONModeResponse(fullText) }
-                let body = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\(Self.jsonEscape(fullText))\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}"
+                guard let body = try? BuddyCompletionWire.completion(id: reqId, model: modelId, created: created, text: fullText, calls: calls, length: length) else {
+                    return swiftBuddyInvalidRequest("Unable to encode completion")
+                }
+                var buffer = ByteBufferAllocator().buffer(capacity: body.count)
+                buffer.writeBytes(body)
                 return Response(status: .ok, headers: swiftBuddyJSONHeaders,
-                                body: .init(byteBuffer: ByteBuffer(string: body)))
+                                body: .init(byteBuffer: buffer))
             }
         }
 
@@ -507,13 +554,17 @@ final class ServerManager: ObservableObject {
             },
             generate: { messages, config in
                 engine.generate(messages: messages, config: config)
+            },
+            generateWithTools: { messages, config, tools, thinking in
+                engine.generate(messages: messages, config: config, tools: tools, structuredHistory: true, thinkingRequest: thinking)
             }
         )
     }
 
     func start(
         modelState: @escaping @Sendable () async -> (ModelState, String?),
-        generate: @escaping @Sendable ([ChatMessage], GenerationConfig) -> AsyncStream<GenerationToken>
+        generate: @escaping @Sendable ([ChatMessage], GenerationConfig) -> AsyncStream<GenerationToken>,
+        generateWithTools: (@Sendable ([ChatMessage], GenerationConfig, [[String: any Sendable]]?, BuddyThinkingRequest) -> AsyncStream<GenerationToken>)? = nil
     ) {
         guard task == nil else { return }
         let configuration = startupConfiguration.normalized
@@ -534,7 +585,8 @@ final class ServerManager: ObservableObject {
             let router = Self.makeRouter(
                 configuration: configuration,
                 modelState: modelState,
-                generate: generate
+                generate: generate,
+                generateWithTools: generateWithTools
             )
 
             let app = Application(
@@ -625,7 +677,9 @@ final class ServerManager: ObservableObject {
         created: Int,
         escapedModelId: String,
         stopSequences: [String] = [],
-        jsonMode: Bool = false
+        jsonMode: Bool = false,
+        allowedToolCalls: Set<String>? = nil,
+        includeAssistantRole: Bool = false
     ) -> AsyncStream<ByteBuffer> {
         AsyncStream<ByteBuffer> { cont in
             let task = Task {
@@ -634,15 +688,42 @@ final class ServerManager: ObservableObject {
                 var bufferingJSON = jsonMode
                 var tokenCount = 0
                 var stoppedInJSONBuffer = false
+                var toolIndex = 0
+                var length = false
+                var sentRole = false
                 var iterator = tokenStream.makeAsyncIterator()
                 func emit(_ text: String) -> Bool {
                     guard !text.isEmpty else { return true }
-                    let chunk = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\(Self.jsonEscape(text))\"},\"finish_reason\":null}]}"
+                    let role = includeAssistantRole && !sentRole ? #""role":"assistant","# : ""
+                    sentRole = true
+                    let chunk = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{\(role)\"content\":\"\(Self.jsonEscape(text))\"},\"finish_reason\":null}]}"
                     if case .terminated = cont.yield(ByteBuffer(string: "data: \(chunk)\n\n")) { return false }
                     return true
                 }
                 while let token = await iterator.next() {
                     guard !Task.isCancelled else { break }
+                    if token.finishReason == .length { length = true; continue }
+                    if let call = token.toolCall {
+                        guard allowedToolCalls?.contains(call.function.name) != false else { continue }
+                        // A structured call closes the current text segment. Release any
+                        // withheld text before sending the indexed call delta.
+                        if bufferingJSON {
+                            _ = emit(JSONModeSupport.jsonModeFlushText(jsonBuffer))
+                            jsonBuffer = ""
+                            bufferingJSON = false
+                        }
+                        _ = emit(matcher.finish())
+                        matcher = StopSequenceMatcher(stopSequences)
+                        let delta = BuddyCompletionWire.callDelta(call, index: toolIndex, includeRole: !sentRole)
+                        sentRole = true
+                        let model = (try? JSONDecoder().decode(String.self, from: Data(escapedModelId.utf8))) ?? "local"
+                        if let data = try? BuddyCompletionWire.chunk(id: reqId, model: model, created: created, delta: delta),
+                           let json = String(data: data, encoding: .utf8) {
+                            if case .terminated = cont.yield(ByteBuffer(string: "data: \(json)\n\n")) { break }
+                        }
+                        toolIndex += 1
+                        continue
+                    }
                     tokenCount += 1
                     if bufferingJSON {
                         // Scan the raw opening before withholding a stop prefix. The raw
@@ -685,8 +766,16 @@ final class ServerManager: ObservableObject {
                     } else {
                         _ = emit(tail)
                     }
-                    if stoppedInJSONBuffer || matcher.matched {
-                        let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"
+                    if length {
+                        let delta = includeAssistantRole && !sentRole ? #"{"role":"assistant"}"# : "{}"
+                        let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":\(delta),\"finish_reason\":\"length\"}]}"
+                        cont.yield(ByteBuffer(string: "data: \(final)\n\n"))
+                    } else if toolIndex > 0 {
+                        let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}"
+                        cont.yield(ByteBuffer(string: "data: \(final)\n\n"))
+                    } else if includeAssistantRole || stoppedInJSONBuffer || matcher.matched {
+                        let delta = includeAssistantRole && !sentRole ? #"{"role":"assistant"}"# : "{}"
+                        let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":\(delta),\"finish_reason\":\"stop\"}]}"
                         cont.yield(ByteBuffer(string: "data: \(final)\n\n"))
                     }
                     cont.yield(ByteBuffer(string: "data: [DONE]\n\n"))

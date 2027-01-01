@@ -32,43 +32,101 @@ public enum JSONModeSupport {
         return trimmed
     }
 
-    /// Cleans a complete non-streaming JSON-mode reply: strips a single outer markdown code
-    /// fence (and any stray trailing closing fence) without mutating triple backticks inside
-    /// JSON string values, then drops a hallucinated leading object only when a second complete
-    /// object accounts for the rest of the reply.
+    /// Cleans a complete non-streaming JSON-mode reply. Fence removal is restricted to
+    /// validated JSON, so backticks inside strings and ambiguous replies remain untouched.
     public static func cleanJSONModeResponse(_ text: String) -> String {
-        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.hasPrefix("```") {
-            let afterTicks = s.dropFirst(3)
-            var strippedOuterFence = false
-            if let newline = afterTicks.firstIndex(where: \.isNewline) {
-                let info = afterTicks[..<newline].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !info.contains(where: { $0 == "{" || $0 == "[" || $0 == "\"" || $0 == ":" }) {
-                    s = String(afterTicks[afterTicks.index(after: newline)...])
-                    strippedOuterFence = true
-                }
-            }
-            if !strippedOuterFence {
-                if afterTicks.lowercased().hasPrefix("json") {
-                    let afterLang = afterTicks.dropFirst(4).drop(while: { $0 == " " || $0 == "\t" })
-                    if afterLang.first == "{" || afterLang.first == "[" {
-                        s = String(afterLang)
-                        strippedOuterFence = true
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func validJSON(_ value: String) -> Bool {
+            (try? JSONSerialization.jsonObject(with: Data(value.utf8), options: [.fragmentsAllowed])) != nil
+        }
+        // Locate a complete container without interpreting delimiters in string values.
+        func containerEnd(_ value: Substring) -> String.Index? {
+            guard value.first == "{" || value.first == "[" else { return nil }
+            let scalars = s.unicodeScalars
+            var i = value.startIndex
+            var stack: [Unicode.Scalar] = []
+            var inString = false
+            var escaped = false
+            while i < value.endIndex {
+                let ch = scalars[i]
+                if inString {
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == "\"" { inString = false }
+                } else {
+                    switch ch {
+                    case "\"": inString = true
+                    case "{": stack.append("}")
+                    case "[": stack.append("]")
+                    case "}", "]":
+                        guard stack.popLast() == ch else { return nil }
+                        if stack.isEmpty { return scalars.index(after: i) }
+                    default: break
                     }
-                } else if afterTicks.first == "{" || afterTicks.first == "[" {
-                    s = String(afterTicks)
-                    strippedOuterFence = true
+                }
+                i = scalars.index(after: i)
+            }
+            return nil
+        }
+        // Accept one container, or the existing two-object hallucinated-prefix case.
+        func payloadAndRemainder(_ body: Substring) -> (String, Substring)? {
+            guard let end = containerEnd(body) else { return nil }
+            let first = String(body[..<end])
+            guard validJSON(first) else { return nil }
+            let rest = body[end...].drop(while: \.isWhitespace)
+            if first.first == "{", rest.first == "{",
+               let secondEnd = containerEnd(rest) {
+                let second = String(rest[..<secondEnd])
+                guard validJSON(second) else { return nil }
+                return (second, rest[secondEnd...].drop(while: \.isWhitespace))
+            }
+            return (first, rest)
+        }
+        func plainProse(_ value: Substring) -> Bool {
+            // Permit prose placeholders such as "{you}", but not another JSON value.
+            let prose = String(value).replacingOccurrences(
+                of: #"\{[A-Za-z_][A-Za-z0-9_]*\}"#, with: "", options: .regularExpression)
+            return !prose.contains(where: { "`{}[]".contains($0) })
+        }
+        func afterClosingFences(_ value: Substring) -> Substring? {
+            var rest = value
+            var found = false
+            while rest.hasPrefix("```") {
+                found = true
+                rest = rest.dropFirst(3).drop(while: \.isWhitespace)
+            }
+            return found ? rest : nil
+        }
+
+        if validJSON(s) { return s }
+        if let opening = s.range(of: "```"), plainProse(s[..<opening.lowerBound]) {
+            var body = s[opening.upperBound...].drop(while: { $0 == " " || $0 == "\t" })
+            // A language tag may occupy its own line, or be "json" inline.
+            if let newline = body.firstIndex(where: \.isNewline) {
+                let tag = body[..<newline].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tag.isEmpty && tag.unicodeScalars.allSatisfy({
+                    CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_+-")).contains($0)
+                }) {
+                    body = body[body.index(after: newline)...]
                 }
             }
-            if strippedOuterFence {
-                s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.prefix(4).lowercased() == "json" {
+                let afterTag = body.dropFirst(4)
+                if afterTag.first?.isWhitespace == true || afterTag.first == "{" || afterTag.first == "[" {
+                    body = afterTag
+                }
+            }
+            body = body.drop(while: \.isWhitespace)
+            if let (payload, rest) = payloadAndRemainder(body) {
+                if let prose = afterClosingFences(rest), plainProse(prose) { return payload }
+                if rest.isEmpty && opening.lowerBound == s.startIndex { return payload }
             }
         }
-        // Strip a trailing closing fence even when no opening fence was seen (the template or
-        // prompt may have consumed it). A JSON value ends in `}` / `]` / etc., so a trailing
-        // run of backticks is never part of a JSON string value.
-        if s.hasSuffix("```") {
-            s = String(s.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        // A template may have consumed the opening fence.
+        if let (payload, rest) = payloadAndRemainder(s[...]),
+           let tail = afterClosingFences(rest), tail.isEmpty {
+            return payload
         }
         return dropLeadingHallucinatedObject(s)
     }

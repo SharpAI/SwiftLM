@@ -210,4 +210,44 @@ final class JSONModeNonStreamingTests: XCTestCase {
         let withTrailingProse = "{\"thought\":\"ok\"}\n{\"answer\":42}\nNote: done"
         XCTAssertEqual(cleanJSONModeResponse(withTrailingProse), withTrailingProse)
     }
+
+    func testPaddedInlineAndRepeatedFencesInNonStreamingResponse() async throws {
+        let payload = #"{"code":"```json\n{}\n```"}"#
+        let inputs = [
+            "```   \t\(payload)\n```",
+            "```json\n\(payload)\n```\n```",
+            "Here is the result:\n```json\n\(payload)\n```\nDone.",
+        ]
+        for input in inputs {
+            XCTAssertEqual(cleanJSONModeResponse(input), payload)
+            let result = try await respond(text: input)
+            XCTAssertEqual(result.content, payload)
+        }
+    }
+
+    func testFenceCleanupDoesNotExtractAmbiguousOrMalformedReplies() {
+        let inputs = [
+            "  ``` jsonish { \"a\": 1 } ```  ",
+            "```json\n{\"a\":1}\n```\n```json\n{\"b\":2}\n```",
+            "Here is the result: {\"a\":1}",
+            "```json\n{\"a\":}\n```",
+            "```json\n{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n```",
+            "Here: ```json\n{\"a\":1}\n``` then {\"b\":2}",
+            "```json\n{\"a\":1}\n````",
+        ]
+        for input in inputs {
+            XCTAssertEqual(cleanJSONModeResponse(input), input.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let raw = #"{"text":"```json ```","nested":{"a":1}}"#
+        XCTAssertEqual(cleanJSONModeResponse(raw), raw)
+    }
+
+    func testRepeatedBareClosingFencesAndLanguageTags() {
+        let payload = #"{"code":"```json\n```"}"#
+        XCTAssertEqual(cleanJSONModeResponse("\(payload)\n```\n  ```"), payload)
+        XCTAssertEqual(cleanJSONModeResponse("```python\n\(payload)\n```"), payload)
+        XCTAssertEqual(cleanJSONModeResponse("```JSON\r\n\(payload)\r\n```"), payload)
+        let prose = "\(payload)\n```\nMore text"
+        XCTAssertEqual(cleanJSONModeResponse(prose), prose)
+    }
 }

@@ -66,7 +66,7 @@ private func swiftBuddyInvalidRequest(_ message: String, param: String? = nil) -
 /// fields remain available to the existing message and compatibility handling.
 private struct SwiftBuddyGenerationOptions: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case temperature, seed, stop
+        case temperature, seed, stop, stream
         case responseFormat = "response_format"
         case topP = "top_p", topK = "top_k", minP = "min_p"
         case maxTokens = "max_tokens", maxCompletionTokens = "max_completion_tokens"
@@ -84,6 +84,7 @@ private struct SwiftBuddyGenerationOptions: Decodable {
     let maxCompletionTokens: Int?
     let seed: Int?
     let stop: [String]
+    let stream: Bool
     let responseFormat: ResponseFormat?
 
     init(from decoder: Decoder) throws {
@@ -120,6 +121,8 @@ private struct SwiftBuddyGenerationOptions: Decodable {
         maxCompletionTokens = try decode(Int.self, .maxCompletionTokens)
         seed = try decode(Int.self, .seed)
         stop = try decode(StopSequences.self, .stop)?.values ?? []
+        // Match the CLI's strict optional Boolean decoding without NSNumber bridging.
+        stream = try values.decodeIfPresent(Bool.self, forKey: .stream) ?? false
     }
 
     func apply(to config: inout GenerationConfig) {
@@ -394,12 +397,16 @@ final class ServerManager: ObservableObject {
             } catch let error as SwiftBuddyGenerationOptions.InvalidField {
                 return swiftBuddyInvalidRequest("Invalid value for '\(error.name)'",
                     param: error.name.hasPrefix("response_format") ? error.name : nil)
+            } catch DecodingError.typeMismatch(_, let context) where context.codingPath.last?.stringValue == "stream" {
+                return swiftBuddyInvalidRequest("Invalid type for 'stream': \(context.debugDescription)", param: "stream")
             } catch {
                 return swiftBuddyInvalidRequest("Invalid JSON body")
             }
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return swiftBuddyInvalidRequest("Invalid JSON body")
             }
+
+            let streamRequested = options.stream
 
             let tools: [[String: any Sendable]]?
             let allowedToolCalls: Set<String>?
@@ -412,8 +419,6 @@ final class ServerManager: ObservableObject {
             } catch {
                 return swiftBuddyInvalidRequest("Invalid tools or tool_choice")
             }
-            let streamRequested = json["stream"] as? Bool ?? false
-
             // 2. Map messages
             guard let messages = json["messages"] as? [Any] else {
                 return swiftBuddyInvalidRequest("'messages' must be an array")

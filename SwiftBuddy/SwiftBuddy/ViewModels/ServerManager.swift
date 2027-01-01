@@ -633,6 +633,7 @@ final class ServerManager: ObservableObject {
                 var jsonBuffer = ""
                 var bufferingJSON = jsonMode
                 var tokenCount = 0
+                var stoppedInJSONBuffer = false
                 var iterator = tokenStream.makeAsyncIterator()
                 func emit(_ text: String) -> Bool {
                     guard !text.isEmpty else { return true }
@@ -643,17 +644,32 @@ final class ServerManager: ObservableObject {
                 while let token = await iterator.next() {
                     guard !Task.isCancelled else { break }
                     tokenCount += 1
-                    let text = matcher.append(token.text)
                     if bufferingJSON {
-                        jsonBuffer += text
+                        // Scan the raw opening before withholding a stop prefix. The raw
+                        // text also determines when the opening reaches the flush threshold.
+                        jsonBuffer += token.text
+                        if let (prefix, _) = checkStopSequences(jsonBuffer, stopSequences: stopSequences) {
+                            _ = emit(JSONModeSupport.jsonModeFlushText(prefix))
+                            jsonBuffer = ""
+                            stoppedInJSONBuffer = true
+                            await Self.cancelTokenStream(tokenStream)
+                            break
+                        }
                         let trimmed = jsonBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                         let doubleBrace = tokenCount >= 3 && trimmed.hasPrefix("{") && trimmed.dropFirst().contains("{")
-                        if matcher.matched || tokenCount >= 32 || doubleBrace {
+                        if tokenCount >= 32 || doubleBrace {
                             bufferingJSON = false
-                            guard emit(JSONModeSupport.jsonModeFlushText(jsonBuffer, trimTrailingWhitespace: matcher.matched)) else { break }
+                            let cleaned = JSONModeSupport.jsonModeFlushText(jsonBuffer, trimTrailingWhitespace: false)
+                            let hold = pendingStopPrefixLength(cleaned.isEmpty ? jsonBuffer : cleaned, stopSequences: stopSequences)
+                            let source = cleaned.isEmpty ? jsonBuffer : cleaned
+                            let suffix = String(source.suffix(hold))
+                            // Seed the ordinary stop matcher with the withheld suffix.
+                            _ = matcher.append(suffix)
+                            guard emit(String(cleaned.dropLast(cleaned.isEmpty ? 0 : hold))) else { break }
                             jsonBuffer = ""
                         }
                     } else {
+                        let text = matcher.append(token.text)
                         guard emit(text) else { break }
                     }
                     if matcher.matched {
@@ -669,7 +685,7 @@ final class ServerManager: ObservableObject {
                     } else {
                         _ = emit(tail)
                     }
-                    if matcher.matched {
+                    if stoppedInJSONBuffer || matcher.matched {
                         let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"
                         cont.yield(ByteBuffer(string: "data: \(final)\n\n"))
                     }

@@ -161,4 +161,25 @@ final class ServerManagerResponseFormatTests: XCTestCase {
             }
         }
     }
+
+    func testRawOpeningDeterminesFlushBeforeStopPrefix() async throws {
+        // The third raw chunk triggers a flush. The leading object is dropped,
+        // and the remaining opening brace is withheld as a possible stop.
+        for stream in [false, true] {
+            let recorder = Recorder()
+            let response = try await post(#", "response_format":{"type":"json_object"},"stop":"{STOP""#,
+                streaming: stream, chunks: ["{}", " ", "{", "STOP"], keepOpen: true, recorder: recorder)
+            XCTAssertEqual(try content(response, streaming: stream), stream ? "" : "{}")
+            XCTAssertTrue(recorder.wasCancelled)
+        }
+    }
+
+    func testWhitespaceOnlyOpeningRetainsStopPrefixAtThreshold() async throws {
+        let recorder = Recorder()
+        let chunks = Array(repeating: " ", count: 31) + ["\n", "ENDignored"]
+        let response = try await post(#", "response_format":{"type":"json_object"},"stop":"\nEND""#,
+            streaming: true, chunks: chunks, keepOpen: true, recorder: recorder)
+        XCTAssertEqual(try content(response, streaming: true), "")
+        XCTAssertTrue(recorder.wasCancelled)
+    }
 }

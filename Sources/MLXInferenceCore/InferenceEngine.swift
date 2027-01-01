@@ -941,7 +941,8 @@ extension InferenceEngine {
         config: GenerationConfig = .default,
         tools: [[String: any Sendable]]? = nil,
         structuredHistory: Bool = false,
-        thinkingRequest: BuddyThinkingRequest? = nil
+        thinkingRequest: BuddyThinkingRequest? = nil,
+        reportFinishReason: Bool = false
     ) -> AsyncStream<GenerationToken> {
         let runID = generationQueue.enqueue()
         return AsyncStream { continuation in
@@ -1194,6 +1195,10 @@ extension InferenceEngine {
                                     if tokenCount <= config.maxTokens { emitText(text) }
                                     continue
                                 }
+                                // HTTP callers requesting termination metadata must let MLX
+                                // deliver its final info event. Bound visible chunks while
+                                // draining that event; UI callers retain the early exit.
+                                if reportFinishReason, tokenCount > config.maxTokens { continue }
                                 // Hard-stop constraint for Gemma 2/3 and DeepSeek MoE bounds since MLX fails to parse multi-array JSON eos_token_id manifests.
                                 // Hold any ambiguous stop-marker prefix across chunks so split markers never leak,
                                 // trim at the earliest marker (dropping trailing text), and never yield empty chunks.
@@ -1211,7 +1216,7 @@ extension InferenceEngine {
                                 heldStopTail = String(candidate.suffix(holdLen))
                                 emitText(releasable)
 
-                                if tokenCount >= config.maxTokens {
+                                if !reportFinishReason, tokenCount >= config.maxTokens {
                                     if !heldStopTail.isEmpty {
                                         emitText(heldStopTail)
                                         heldStopTail = ""
@@ -1228,7 +1233,7 @@ extension InferenceEngine {
                                     function: .init(name: call.function.name, arguments: json))
                                 continuation.yield(GenerationToken(text: "", toolCall: wire))
                             } else if case .info(let info) = generation {
-                                if structuredHistory, case .length = info.stopReason {
+                                if (structuredHistory || reportFinishReason), case .length = info.stopReason {
                                     continuation.yield(GenerationToken(text: "", finishReason: .length))
                                 }
                                 // `proposedDraftTokens`/`acceptedDraftTokens` are `Int?` as of

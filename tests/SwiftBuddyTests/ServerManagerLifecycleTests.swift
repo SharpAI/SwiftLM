@@ -430,9 +430,12 @@ final class ServerManagerLifecycleTests: XCTestCase {
         let sseLines = genSSE.body
             .components(separatedBy: "\n")
             .filter { $0.hasPrefix("data: ") }
-        XCTAssertEqual(sseLines.count, 2, "expected 1 token chunk + [DONE], got: \(genSSE.body)")
+        XCTAssertEqual(sseLines.count, 3, "expected token, stop, [DONE], got: \(genSSE.body)")
         let chunkJSON = try parseJSONObject(String(sseLines[0].dropFirst("data: ".count)))
         XCTAssertEqual(chunkJSON["model"] as? String, modelId)
+        let terminalJSON = try parseJSONObject(String(sseLines[1].dropFirst("data: ".count)))
+        let terminalChoices = try XCTUnwrap(terminalJSON["choices"] as? [[String: Any]])
+        XCTAssertEqual(terminalChoices.first?["finish_reason"] as? String, "stop")
         XCTAssertEqual(sseLines.last, "data: [DONE]")
 
         server.stop()

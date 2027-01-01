@@ -540,7 +540,7 @@ final class ServerManager: ObservableObject {
                 }
                 fullText += matcher.finish()
                 if jsonMode { fullText = JSONModeSupport.cleanJSONModeResponse(fullText) }
-                guard let body = try? BuddyCompletionWire.completion(id: reqId, model: modelId, created: created, text: fullText, calls: calls, length: length) else {
+                guard let body = try? BuddyCompletionWire.completion(id: reqId, model: modelId, created: created, text: fullText, calls: calls, length: length && !matcher.matched) else {
                     return swiftBuddyInvalidRequest("Unable to encode completion")
                 }
                 var buffer = ByteBufferAllocator().buffer(capacity: body.count)
@@ -559,7 +559,7 @@ final class ServerManager: ObservableObject {
                 await MainActor.run { (engine.state, engine.loadedModelId) }
             },
             generate: { messages, config in
-                engine.generate(messages: messages, config: config)
+                engine.generate(messages: messages, config: config, reportFinishReason: true)
             },
             generateWithTools: { messages, config, tools, thinking in
                 engine.generate(messages: messages, config: config, tools: tools, structuredHistory: true, thinkingRequest: thinking)
@@ -772,14 +772,14 @@ final class ServerManager: ObservableObject {
                     } else {
                         _ = emit(tail)
                     }
-                    if length {
+                    if length && !stoppedInJSONBuffer && !matcher.matched {
                         let delta = includeAssistantRole && !sentRole ? #"{"role":"assistant"}"# : "{}"
                         let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":\(delta),\"finish_reason\":\"length\"}]}"
                         cont.yield(ByteBuffer(string: "data: \(final)\n\n"))
                     } else if toolIndex > 0 {
                         let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}"
                         cont.yield(ByteBuffer(string: "data: \(final)\n\n"))
-                    } else if includeAssistantRole || stoppedInJSONBuffer || matcher.matched {
+                    } else {
                         let delta = includeAssistantRole && !sentRole ? #"{"role":"assistant"}"# : "{}"
                         let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":\(delta),\"finish_reason\":\"stop\"}]}"
                         cont.yield(ByteBuffer(string: "data: \(final)\n\n"))

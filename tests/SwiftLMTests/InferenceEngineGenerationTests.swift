@@ -484,6 +484,38 @@ final class InferenceEngineGenerationTests: XCTestCase {
     // MARK: - 3. stopGeneration / consumer break / unload cancel active task
 
     @MainActor
+    func testHTTPFinishMetadataFromRealGeneration() async {
+        func collect(_ ids: [Int], table: [Int: String], cap: Int, report: Bool) async -> [GenerationToken] {
+            let model = MockLanguageModel(vocabSize: 16, mode: .sequence(ids, repeatLast: true))
+            let engine = makeEngine(model: model, table: table, eosTokenID: 15)
+            var tokens: [GenerationToken] = []
+            for await token in engine.generate(messages: [.user("hi")],
+                config: GenerationConfig(maxTokens: cap, temperature: 0.0), reportFinishReason: report) {
+                tokens.append(token)
+            }
+            return tokens
+        }
+
+        let capped = await collect([1, 2, 3, 4], table: [1: "a", 2: "b", 3: "c", 4: "d"], cap: 3, report: true)
+        XCTAssertEqual(capped.map(\.text).joined(), "abc")
+        XCTAssertEqual(capped.compactMap(\.finishReason), [.length])
+        let ui = await collect([1, 2, 3, 4], table: [1: "a", 2: "b", 3: "c", 4: "d"], cap: 3, report: false)
+        XCTAssertEqual(ui.map(\.text).joined(), "abc")
+        XCTAssertTrue(ui.compactMap(\.finishReason).isEmpty)
+
+        let natural = await collect([1, 15], table: [1: "hello"], cap: 5, report: true)
+        XCTAssertEqual(natural.map(\.text).joined(), "hello")
+        XCTAssertTrue(natural.compactMap(\.finishReason).isEmpty)
+
+        let marker = await collect([1, 2, 3], table: [1: "hi ", 2: "<|im_", 3: "end|>tail"], cap: 3, report: true)
+        XCTAssertEqual(marker.map(\.text).joined(), "hi ")
+        XCTAssertTrue(marker.compactMap(\.finishReason).isEmpty)
+        let partial = await collect([1, 2], table: [1: "hi ", 2: "<"], cap: 2, report: true)
+        XCTAssertEqual(partial.map(\.text).joined(), "hi <")
+        XCTAssertEqual(partial.compactMap(\.finishReason), [.length])
+    }
+
+    @MainActor
     func testStopGenerationCancelsActiveGenerationTaskAndRestoresReadyState() async {
         let model = MockLanguageModel(
             vocabSize: 16,

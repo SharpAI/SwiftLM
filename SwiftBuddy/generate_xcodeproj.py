@@ -86,6 +86,7 @@ for p in sorted(Path("SwiftBuddy").rglob("*.swift")):
 
 # ── MLXInferenceCore sources (path relative to SwiftBuddy/)
 core_sources = [
+    ("../Sources/MLXInferenceCore/JSONMode.swift",             uid(), uid()),
     ("../Sources/MLXInferenceCore/ChatMessage.swift",          uid(), uid()),
     ("../Sources/MLXInferenceCore/CLICommandBuilder.swift",    uid(), uid()),
     ("../Sources/MLXInferenceCore/GenerationConfig.swift",     uid(), uid()),

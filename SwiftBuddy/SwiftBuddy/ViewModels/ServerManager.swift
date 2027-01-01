@@ -55,8 +55,9 @@ private func swiftBuddyJSONString(_ value: String) -> String {
     return string
 }
 
-private func swiftBuddyInvalidRequest(_ message: String) -> Response {
-    let body = #"{"error":{"message":\#(swiftBuddyJSONString(message)),"type":"invalid_request_error"}}"#
+private func swiftBuddyInvalidRequest(_ message: String, param: String? = nil) -> Response {
+    let parameter = param.map { #","param":\#(swiftBuddyJSONString($0))"# } ?? ""
+    let body = #"{"error":{"message":\#(swiftBuddyJSONString(message)),"type":"invalid_request_error"\#(parameter)}}"#
     return Response(status: .badRequest, headers: swiftBuddyJSONHeaders,
                     body: .init(byteBuffer: ByteBuffer(string: body)))
 }
@@ -66,6 +67,7 @@ private func swiftBuddyInvalidRequest(_ message: String) -> Response {
 private struct SwiftBuddyGenerationOptions: Decodable {
     private enum CodingKeys: String, CodingKey {
         case temperature, seed, stop
+        case responseFormat = "response_format"
         case topP = "top_p", topK = "top_k", minP = "min_p"
         case maxTokens = "max_tokens", maxCompletionTokens = "max_completion_tokens"
     }
@@ -82,6 +84,7 @@ private struct SwiftBuddyGenerationOptions: Decodable {
     let maxCompletionTokens: Int?
     let seed: Int?
     let stop: [String]
+    let responseFormat: ResponseFormat?
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -93,6 +96,17 @@ private struct SwiftBuddyGenerationOptions: Decodable {
             let value = try decode(Float.self, key)
             if let value, !value.isFinite { throw InvalidField(name: key.rawValue) }
             return value
+        }
+        do {
+            responseFormat = try values.decodeIfPresent(ResponseFormat.self, forKey: .responseFormat)
+        } catch let DecodingError.typeMismatch(_, context) {
+            throw InvalidField(name: context.codingPath.map(\.stringValue).joined(separator: "."))
+        } catch let DecodingError.valueNotFound(_, context) {
+            throw InvalidField(name: context.codingPath.map(\.stringValue).joined(separator: "."))
+        } catch let DecodingError.keyNotFound(key, context) {
+            throw InvalidField(name: (context.codingPath + [key]).map(\.stringValue).joined(separator: "."))
+        } catch {
+            throw InvalidField(name: CodingKeys.responseFormat.rawValue)
         }
         temperature = try float(.temperature)
         topP = try float(.topP)
@@ -377,7 +391,8 @@ final class ServerManager: ObservableObject {
             do {
                 options = try JSONDecoder().decode(SwiftBuddyGenerationOptions.self, from: data)
             } catch let error as SwiftBuddyGenerationOptions.InvalidField {
-                return swiftBuddyInvalidRequest("Invalid value for '\(error.name)'")
+                return swiftBuddyInvalidRequest("Invalid value for '\(error.name)'",
+                    param: error.name.hasPrefix("response_format") ? error.name : nil)
             } catch {
                 return swiftBuddyInvalidRequest("Invalid JSON body")
             }
@@ -409,6 +424,14 @@ final class ServerManager: ObservableObject {
                 case "tool":                chatMessages.append(.tool(content))
                 case "user":                chatMessages.append(.user(content))
                 default:                    chatMessages.append(.user(content))
+                }
+            }
+            let jsonMode = options.responseFormat?.type == "json_object"
+            if jsonMode {
+                if chatMessages.first?.role == .system {
+                    chatMessages[0].content += "\n\n" + JSONModeSupport.instruction
+                } else {
+                    chatMessages.insert(.system(JSONModeSupport.instruction), at: 0)
                 }
             }
 
@@ -447,7 +470,8 @@ final class ServerManager: ObservableObject {
                     reqId: reqId,
                     created: created,
                     escapedModelId: escapedModelId,
-                    stopSequences: options.stop + chatStopMarkers
+                    stopSequences: options.stop + chatStopMarkers,
+                    jsonMode: jsonMode
                 )
                 return Response(status: .ok, headers: sseHeaders,
                                 body: .init(asyncSequence: sseStream))
@@ -466,6 +490,7 @@ final class ServerManager: ObservableObject {
                     }
                 }
                 fullText += matcher.finish()
+                if jsonMode { fullText = JSONModeSupport.cleanJSONModeResponse(fullText) }
                 let body = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\(Self.jsonEscape(fullText))\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}"
                 return Response(status: .ok, headers: swiftBuddyJSONHeaders,
                                 body: .init(byteBuffer: ByteBuffer(string: body)))
@@ -599,11 +624,16 @@ final class ServerManager: ObservableObject {
         reqId: String,
         created: Int,
         escapedModelId: String,
-        stopSequences: [String] = []
+        stopSequences: [String] = [],
+        jsonMode: Bool = false
     ) -> AsyncStream<ByteBuffer> {
         AsyncStream<ByteBuffer> { cont in
             let task = Task {
                 var matcher = StopSequenceMatcher(stopSequences)
+                var jsonBuffer = ""
+                var bufferingJSON = jsonMode
+                var tokenCount = 0
+                var stoppedInJSONBuffer = false
                 var iterator = tokenStream.makeAsyncIterator()
                 func emit(_ text: String) -> Bool {
                     guard !text.isEmpty else { return true }
@@ -613,15 +643,49 @@ final class ServerManager: ObservableObject {
                 }
                 while let token = await iterator.next() {
                     guard !Task.isCancelled else { break }
-                    guard emit(matcher.append(token.text)) else { break }
+                    tokenCount += 1
+                    if bufferingJSON {
+                        // Scan the raw opening before withholding a stop prefix. The raw
+                        // text also determines when the opening reaches the flush threshold.
+                        jsonBuffer += token.text
+                        if let (prefix, _) = checkStopSequences(jsonBuffer, stopSequences: stopSequences) {
+                            _ = emit(JSONModeSupport.jsonModeFlushText(prefix))
+                            jsonBuffer = ""
+                            stoppedInJSONBuffer = true
+                            await Self.cancelTokenStream(tokenStream)
+                            break
+                        }
+                        let trimmed = jsonBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let doubleBrace = tokenCount >= 3 && trimmed.hasPrefix("{") && trimmed.dropFirst().contains("{")
+                        if tokenCount >= 32 || doubleBrace {
+                            bufferingJSON = false
+                            let cleaned = JSONModeSupport.jsonModeFlushText(jsonBuffer, trimTrailingWhitespace: false)
+                            let hold = pendingStopPrefixLength(cleaned.isEmpty ? jsonBuffer : cleaned, stopSequences: stopSequences)
+                            let source = cleaned.isEmpty ? jsonBuffer : cleaned
+                            let suffix = String(source.suffix(hold))
+                            // Seed the ordinary stop matcher with the withheld suffix.
+                            _ = matcher.append(suffix)
+                            guard emit(String(cleaned.dropLast(cleaned.isEmpty ? 0 : hold))) else { break }
+                            jsonBuffer = ""
+                        }
+                    } else {
+                        let text = matcher.append(token.text)
+                        guard emit(text) else { break }
+                    }
                     if matcher.matched {
                         await Self.cancelTokenStream(tokenStream)
                         break
                     }
                 }
                 if !Task.isCancelled {
-                    _ = emit(matcher.finish())
-                    if matcher.matched {
+                    let tail = matcher.finish()
+                    if bufferingJSON {
+                        jsonBuffer += tail
+                        _ = emit(JSONModeSupport.jsonModeFlushText(jsonBuffer))
+                    } else {
+                        _ = emit(tail)
+                    }
+                    if stoppedInJSONBuffer || matcher.matched {
                         let final = "{\"id\":\"\(reqId)\",\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(escapedModelId),\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"
                         cont.yield(ByteBuffer(string: "data: \(final)\n\n"))
                     }

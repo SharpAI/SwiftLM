@@ -62,7 +62,7 @@ final class ServerManagerContentPartsTests: XCTestCase {
     func testRouterKeepsUnimplementedFieldsCompatible() async throws {
         for stream in [false, true] {
             let recorder = GenerationRecorder()
-            let body = #"{"stream":\#(stream),"messages":[],"tools":"ignored","response_format":7,"frequency_penalty":0.5,"presence_penalty":0.4,"repetition_penalty":true}"#
+            let body = #"{"stream":\#(stream),"messages":[],"tools":"ignored","frequency_penalty":0.5,"presence_penalty":0.4,"repetition_penalty":true}"#
             let response = try await postCompletion(body, recorder: recorder, repetitionPenalty: 1.27)
             XCTAssertEqual(response.status, .ok)
             XCTAssertEqual(try XCTUnwrap(recorder.configs.first).repetitionPenalty, 1.27, accuracy: 0.0001)

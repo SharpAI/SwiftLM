@@ -44,10 +44,6 @@ public struct StreamOptions: Decodable {
     }
 }
 
-public struct ResponseFormat: Decodable {
-    public let type: String
-}
-
 public struct ChatCompletionRequest: Decodable {
     public struct Message: Decodable {
         public let role: String

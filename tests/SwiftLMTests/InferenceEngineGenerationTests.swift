@@ -507,6 +507,18 @@ final class InferenceEngineGenerationTests: XCTestCase {
         XCTAssertEqual(natural.map(\.text).joined(), "hello")
         XCTAssertTrue(natural.compactMap(\.finishReason).isEmpty)
 
+        let eosAtCap = await collect([1, 15], table: [1: "hello"], cap: 2, report: true)
+        XCTAssertEqual(eosAtCap.map(\.text).joined(), "hello")
+        XCTAssertTrue(eosAtCap.compactMap(\.finishReason).isEmpty)
+
+        for cap in [0, -1] {
+            let empty = await collect([1], table: [1: "unused"], cap: cap, report: true)
+            XCTAssertEqual(empty.map(\.text).joined(), "")
+            XCTAssertEqual(empty.compactMap(\.finishReason), [.length])
+            let emptyUI = await collect([1], table: [1: "unused"], cap: cap, report: false)
+            XCTAssertTrue(emptyUI.isEmpty)
+        }
+
         let marker = await collect([1, 2, 3], table: [1: "hi ", 2: "<|im_", 3: "end|>tail"], cap: 3, report: true)
         XCTAssertEqual(marker.map(\.text).joined(), "hi ")
         XCTAssertTrue(marker.compactMap(\.finishReason).isEmpty)

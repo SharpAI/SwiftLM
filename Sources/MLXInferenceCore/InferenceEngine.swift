@@ -974,6 +974,9 @@ extension InferenceEngine {
                 }
 
                 guard config.maxTokens > 0 else {
+                    if reportFinishReason {
+                        continuation.yield(GenerationToken(text: "", finishReason: .length))
+                    }
                     return
                 }
 

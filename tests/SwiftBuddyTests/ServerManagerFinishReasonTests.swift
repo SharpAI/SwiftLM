@@ -17,9 +17,11 @@ final class ServerManagerFinishReasonTests: XCTestCase {
                     continuation.yield(GenerationToken(text: "hello"))
                     if stop {
                         continuation.yield(GenerationToken(text: "EN"))
+                        if length { continuation.yield(GenerationToken(text: "", finishReason: .length)) }
                         continuation.yield(GenerationToken(text: "Dignored"))
+                    } else if length {
+                        continuation.yield(GenerationToken(text: "", finishReason: .length))
                     }
-                    if length { continuation.yield(GenerationToken(text: "", finishReason: .length)) }
                     continuation.finish()
                 }
             }

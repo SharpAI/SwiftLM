@@ -11,8 +11,15 @@ final class ServerManagerToolCallsTests: XCTestCase {
     private final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
         private var recorded: [[ChatMessage]] = []
-        func record(_ messages: [ChatMessage]) { lock.withLock { recorded.append(messages) } }
+        private var schemas: [[[String: any Sendable]]?] = []
+        func record(_ messages: [ChatMessage], tools: [[String: any Sendable]]?) {
+            lock.withLock {
+                recorded.append(messages)
+                schemas.append(tools)
+            }
+        }
         var calls: [[ChatMessage]] { lock.withLock { recorded } }
+        var toolSchemas: [[[String: any Sendable]]?] { lock.withLock { schemas } }
     }
 
     private func post(_ body: Data, recorder: Recorder, fixture: [GenerationToken]? = nil) async throws -> TestResponse {
@@ -21,8 +28,8 @@ final class ServerManagerToolCallsTests: XCTestCase {
             modelState: { (.ready(modelId: "test"), nil) },
             loadConfig: { .default },
             generate: { _, _ in AsyncStream { $0.finish() } },
-            generateWithTools: { messages, _, _, _ in
-                recorder.record(messages)
+            generateWithTools: { messages, _, tools, _ in
+                recorder.record(messages, tools: tools)
                 return AsyncStream { stream in
                     if let fixture {
                         for token in fixture { stream.yield(token) }
@@ -58,6 +65,11 @@ final class ServerManagerToolCallsTests: XCTestCase {
             let request: [String: Any] = ["messages": [user], "tools": tools, "stream": streaming]
             let response = try await post(JSONSerialization.data(withJSONObject: request), recorder: recorder)
             XCTAssertEqual(response.status, .ok)
+            let offered = try XCTUnwrap(recorder.toolSchemas.first ?? nil)
+            let functions = try offered.map { try XCTUnwrap($0["function"] as? [String: any Sendable]) }
+            XCTAssertEqual(functions.compactMap { $0["name"] as? String }, ["weather", "clock"])
+            XCTAssertEqual((functions[0]["parameters"] as? [String: any Sendable])?["type"] as? String, "object")
+            XCTAssertNil(functions[1]["parameters"])
             let bytes = Data(response.body.readableBytesView)
             let calls: [[String: Any]]
             if streaming {
@@ -86,8 +98,30 @@ final class ServerManagerToolCallsTests: XCTestCase {
                 ["role": "tool", "content": "sunny", "tool_call_id": try XCTUnwrap(calls[0]["id"]), "name": "weather"],
                 ["role": "tool", "content": "noon", "tool_call_id": try XCTUnwrap(calls[1]["id"]), "name": "clock"]
             ]
-            let follow = try await post(JSONSerialization.data(withJSONObject: ["messages": history]), recorder: recorder)
+            let follow = try await post(JSONSerialization.data(withJSONObject: ["messages": history, "stream": streaming]), recorder: recorder)
             XCTAssertEqual(follow.status, .ok)
+            XCTAssertEqual(recorder.toolSchemas.count, 2)
+            XCTAssertNil(recorder.toolSchemas[1])
+            let followBytes = Data(follow.body.readableBytesView)
+            if streaming {
+                let events = String(decoding: followBytes, as: UTF8.self).components(separatedBy: "\n\n")
+                XCTAssertTrue(events.contains("data: [DONE]"))
+                let choices = try events.filter { $0.hasPrefix("data: {") }.map { event in
+                    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(event.dropFirst(6).utf8)) as? [String: Any])
+                    return try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+                }
+                let deltas = choices.compactMap { $0["delta"] as? [String: Any] }
+                XCTAssertEqual(deltas.compactMap { $0["content"] as? String }.joined(), "done")
+                XCTAssertEqual(deltas.compactMap { $0["role"] as? String }, ["assistant"])
+                XCTAssertEqual(choices.last?["finish_reason"] as? String, "stop")
+            } else {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: followBytes) as? [String: Any])
+                let choice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+                let message = try XCTUnwrap(choice["message"] as? [String: Any])
+                XCTAssertEqual(message["role"] as? String, "assistant")
+                XCTAssertEqual(message["content"] as? String, "done")
+                XCTAssertEqual(choice["finish_reason"] as? String, "stop")
+            }
             let messages = try XCTUnwrap(recorder.calls.last)
             let generator = DefaultMessageGenerator()
             let assistant = generator.generate(message: try messages[1].buddyChatMessage())
@@ -103,6 +137,10 @@ final class ServerManagerToolCallsTests: XCTestCase {
             let firstFunction = try XCTUnwrap(mappedCalls[0]["function"] as? [String: any Sendable])
             XCTAssertEqual(firstFunction["name"] as? String, "weather")
             XCTAssertEqual((firstFunction["arguments"] as? [String: any Sendable])?["city"] as? String, "Paris")
+            let secondFunction = try XCTUnwrap(mappedCalls[1]["function"] as? [String: any Sendable])
+            XCTAssertEqual(secondFunction["name"] as? String, "clock")
+            XCTAssertTrue((try XCTUnwrap(secondFunction["arguments"] as? [String: any Sendable])).isEmpty)
+            XCTAssertEqual(second["content"] as? String, "noon")
         }
     }
 
@@ -119,6 +157,10 @@ final class ServerManagerToolCallsTests: XCTestCase {
                 if choice as? String == "none" { XCTAssertFalse(text.contains("call_2")) }
                 else { XCTAssertTrue(text.contains("call_2")) }
                 XCTAssertEqual(recorder.calls.first?.first?.role, .user)
+                let offered = recorder.toolSchemas.first ?? nil
+                let names = offered?.compactMap { ($0["function"] as? [String: any Sendable])?["name"] as? String }
+                if choice as? String == "none" { XCTAssertNil(names) }
+                else { XCTAssertEqual(names, ["clock"]) }
             }
             for invalid: [String: Any] in [
                 ["messages": [["content": "missing role"]]],

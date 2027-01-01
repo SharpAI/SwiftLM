@@ -37,11 +37,13 @@ final class JSONModeNonStreamingTests: XCTestCase {
     private func respond(
         text: String,
         jsonMode: Bool = true,
-        enableThinking: Bool = false
+        enableThinking: Bool = false,
+        stopReason: GenerateStopReason = .stop,
+        stopSequences: [String] = []
     ) async throws -> (content: String, reasoning: String?) {
         let (stream, continuation) = AsyncStream<Generation>.makeStream()
         continuation.yield(.chunk(text, tokenId: 1))
-        continuation.yield(info())
+        continuation.yield(info(stopReason: stopReason))
         continuation.finish()
 
         let semaphore = AsyncSemaphore(limit: 1)
@@ -50,7 +52,7 @@ final class JSONModeNonStreamingTests: XCTestCase {
         let response = try await handleChatNonStreaming(
             stream: stream,
             modelId: "test-model",
-            stopSequences: [],
+            stopSequences: stopSequences,
             promptTokenCount: 3,
             enableThinking: enableThinking,
             jsonMode: jsonMode,
@@ -284,4 +286,82 @@ final class JSONModeNonStreamingTests: XCTestCase {
         XCTAssertEqual(cleanJSONModeResponse(prose), prose)
         XCTAssertEqual(cleanJSONModeResponse("```json\n{\"a\":1}\n{\"b\":2}\n```"), "{\"b\":2}")
     }
+
+    func testUnfinishedFencedObjectInNonStreamingResponse() async throws {
+        // Preserve the partial payload when the token limit is reached.
+        let payload = "{\n  \"city\": \"Paris\",\n  \"country\": \"France\",\n  \"population\": "
+        let result = try await respond(text: "```json\n" + payload, stopReason: .length)
+        XCTAssertEqual(result.content, payload)
+        let withTicks = "{\"snippet\":\"```swift"
+        XCTAssertEqual(cleanJSONModeResponse("```json\n" + withTicks, truncated: true), withTicks)
+    }
+
+    func testUnfinishedFenceCleanupPreservesAmbiguousReplies() {
+        let inputs = [
+            "Note:\n```json\n{\"a\":",
+            "```json\n{\"a\": ]",
+            "```json\n{\"a\": 1, }",
+            "```json\n{\"a\": 1}\n```json\nunfinished",
+            "```json\n{\"a\":\n```json\nunfinished",
+            "```json\n{\"a\": \"unfinished\n```json\nunfinished",
+        ]
+        for input in inputs {
+            XCTAssertEqual(cleanJSONModeResponse(input), input)
+        }
+    }
+
+    func testRecordedLengthStoppedFencedObject() async throws {
+        let recorded = #"""
+        ```json
+        {
+          "city": "Paris",
+          "country": "France",
+          "population": 2480000,
+          "gdp_per_head": 12000,
+          "economy": "industrial",
+          "language": "French",
+          "timezone": "Europe/Paris",
+          "weather": "sunny",
+          "transportation": "bicycle",
+          "food": "vegetarian",
+          "education": "high",
+          "crime": "low",
+          "crime_rate": "low",
+          "health
+        """#
+        let payload = String(recorded.dropFirst("```json\n".count))
+        let length = try await respond(text: recorded, stopReason: .length)
+        XCTAssertEqual(length.content, payload)
+        let natural = try await respond(text: recorded)
+        XCTAssertEqual(natural.content, recorded)
+        let stopped = try await respond(text: recorded + "STOP", stopReason: .length, stopSequences: ["STOP"])
+        XCTAssertEqual(stopped.content, recorded)
+    }
+
+    func testLengthStoppedMalformedContainersRemainUntouched() {
+        let inputs = [
+            #"```json{"a": Note: incomplete"#,
+            #"```json{"a":"bad\q"#,
+            "```json\n{\"a\":\"unfinished\n",
+            "```json\n{\"a\":\n```json\nunfinished",
+            "Note:\n```json\n{\"a\":",
+        ]
+        for input in inputs {
+            XCTAssertEqual(cleanJSONModeResponse(input, truncated: true), input.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    func testFencedTrailingCommasArePreserved() {
+        let inputs = [
+            "```json\n{\"a\": 1, }",
+            "```json\n{\"a\": [1,\n  ]}\n```",
+            "```json\n[{\"a\": 1,\n  }]\n```",
+        ]
+        for input in inputs {
+            XCTAssertEqual(cleanJSONModeResponse(input, truncated: true), input)
+        }
+        let quoted = #"{"a":"comma, } and , ]"}"#
+        XCTAssertEqual(cleanJSONModeResponse("```json\n\(quoted)\n```"), quoted)
+    }
+
 }

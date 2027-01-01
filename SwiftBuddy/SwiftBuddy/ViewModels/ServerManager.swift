@@ -539,7 +539,9 @@ final class ServerManager: ObservableObject {
                     }
                 }
                 fullText += matcher.finish()
-                if jsonMode { fullText = JSONModeSupport.cleanJSONModeResponse(fullText) }
+                if jsonMode {
+                    fullText = JSONModeSupport.cleanJSONModeResponse(fullText, truncated: length && !matcher.matched)
+                }
                 guard let body = try? BuddyCompletionWire.completion(id: reqId, model: modelId, created: created, text: fullText, calls: calls, length: length && !matcher.matched) else {
                     return swiftBuddyInvalidRequest("Unable to encode completion")
                 }

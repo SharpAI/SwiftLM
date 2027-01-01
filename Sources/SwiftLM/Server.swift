@@ -4189,7 +4189,9 @@ func startSSEKeepalive(
 func jsonModeFlushText(_ buffered: String, trimTrailingWhitespace: Bool = true) -> String {
     JSONModeSupport.jsonModeFlushText(buffered, trimTrailingWhitespace: trimTrailingWhitespace)
 }
-func cleanJSONModeResponse(_ text: String) -> String { JSONModeSupport.cleanJSONModeResponse(text) }
+func cleanJSONModeResponse(_ text: String, truncated: Bool = false) -> String {
+    JSONModeSupport.cleanJSONModeResponse(text, truncated: truncated)
+}
 func jsonObjectEnd(in text: String, from start: String.Index) -> String.Index? {
     JSONModeSupport.jsonObjectEnd(in: text, from: start)
 }
@@ -4758,7 +4760,7 @@ func handleChatNonStreaming(
 
     // ── JSON mode cleanup ──
     if jsonMode {
-        responseContent = cleanJSONModeResponse(responseContent)
+        responseContent = cleanJSONModeResponse(responseContent, truncated: finishReason == "length")
     }
 
     let totalTokens = promptTokenCount + completionTokenCount

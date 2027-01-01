@@ -270,6 +270,7 @@ final class JSONModeNonStreamingTests: XCTestCase {
             "Note:\ntrue\n```json\n{\"a\":1}\n```",
             "```json\n{\"a\":1}\n```\n42\nDone.",
             "```json\n{\"a\":1}\n``` json\nunfinished",
+            "```json\n{\"a\":1}```\n``` json\nunfinished",
         ]
         for input in inputs {
             XCTAssertEqual(cleanJSONModeResponse(input), input)

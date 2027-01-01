@@ -131,7 +131,7 @@ public enum JSONModeSupport {
                 guard s[previous].isWhitespace else { break }
                 before = previous
             }
-            let standalone = before == s.startIndex || s[s.index(before: before)].isNewline
+            var standalone = before == s.startIndex || s[s.index(before: before)].isNewline
             while rest.hasPrefix("```") {
                 found = true
                 rest = rest.dropFirst(3)
@@ -143,7 +143,11 @@ public enum JSONModeSupport {
                     guard sameLine.isEmpty || sameLine.first?.isNewline == true ||
                             sameLine.hasPrefix("```") else { return nil }
                 }
-                rest = rest.drop(while: \.isWhitespace)
+                let next = rest.drop(while: \.isWhitespace)
+                if rest[..<next.startIndex].contains(where: \.isNewline) {
+                    standalone = true
+                }
+                rest = next
             }
             return found ? rest : nil
         }

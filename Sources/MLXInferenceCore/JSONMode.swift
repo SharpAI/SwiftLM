@@ -49,6 +49,7 @@ public enum JSONModeSupport {
             var stack: [Unicode.Scalar] = []
             var inString = false
             var escaped = false
+            var lastSignificant: Unicode.Scalar?
             while i < value.endIndex {
                 let ch = scalars[i]
                 if inString {
@@ -61,10 +62,12 @@ public enum JSONModeSupport {
                     case "{": stack.append("}")
                     case "[": stack.append("]")
                     case "}", "]":
-                        guard stack.popLast() == ch else { return nil }
+                        // Foundation may accept trailing commas in malformed JSON.
+                        guard lastSignificant != ",", stack.popLast() == ch else { return nil }
                         if stack.isEmpty { return scalars.index(after: i) }
                     default: break
                     }
+                    if !ch.properties.isWhitespace { lastSignificant = ch }
                 }
                 i = scalars.index(after: i)
             }

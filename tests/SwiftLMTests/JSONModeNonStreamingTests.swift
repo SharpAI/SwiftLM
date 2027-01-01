@@ -351,4 +351,17 @@ final class JSONModeNonStreamingTests: XCTestCase {
         }
     }
 
+    func testFencedTrailingCommasArePreserved() {
+        let inputs = [
+            "```json\n{\"a\": 1, }",
+            "```json\n{\"a\": [1,\n  ]}\n```",
+            "```json\n[{\"a\": 1,\n  }]\n```",
+        ]
+        for input in inputs {
+            XCTAssertEqual(cleanJSONModeResponse(input, truncated: true), input)
+        }
+        let quoted = #"{"a":"comma, } and , ]"}"#
+        XCTAssertEqual(cleanJSONModeResponse("```json\n\(quoted)\n```"), quoted)
+    }
+
 }

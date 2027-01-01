@@ -95,13 +95,22 @@ public enum ThermalLevel: Sendable {
 
 // MARK: — Generation Token
 
+public enum BuddyGenerationFinishReason: Equatable, Sendable {
+    case length
+}
+
 public struct GenerationToken: Sendable {
     public let text: String
     public let isThinking: Bool
+    public let toolCall: BuddyToolCall?
+    public let finishReason: BuddyGenerationFinishReason?
 
-    public init(text: String, isThinking: Bool = false) {
+    public init(text: String, isThinking: Bool = false, toolCall: BuddyToolCall? = nil,
+                finishReason: BuddyGenerationFinishReason? = nil) {
         self.text = text
         self.isThinking = isThinking
+        self.toolCall = toolCall
+        self.finishReason = finishReason
     }
 }
 
@@ -929,7 +938,10 @@ extension InferenceEngine {
     ///   nested call will wait for the outer stream to finish and deadlock.
     public nonisolated func generate(
         messages: [ChatMessage],
-        config: GenerationConfig = .default
+        config: GenerationConfig = .default,
+        tools: [[String: any Sendable]]? = nil,
+        structuredHistory: Bool = false,
+        thinkingRequest: BuddyThinkingRequest? = nil
     ) -> AsyncStream<GenerationToken> {
         let runID = generationQueue.enqueue()
         return AsyncStream { continuation in
@@ -971,6 +983,8 @@ extension InferenceEngine {
                 var latchedSSDError: Error? = nil
 
                 do {
+                    let structuredMessages: [Chat.Message]? = structuredHistory
+                        ? try messages.map { try $0.buddyChatMessage() } : nil
                     var finalMessages: [[String: String]] = []
                     var pendingSystemContext = ""
                     
@@ -1013,6 +1027,9 @@ extension InferenceEngine {
                         repetitionPenalty: config.repetitionPenalty,
                         prefillStepSize: config.prefillSize
                     )
+                    if structuredHistory {
+                        params.toolCallPolicy = .init(recovery: .disabled)
+                    }
                     params.repetitionContextSize = 20
                     // MLXLMCommon samplers draw from their own RandomState seeded via
                     // GenerateParameters.seed (#219); also seed global MLXRandom for paths
@@ -1028,10 +1045,18 @@ extension InferenceEngine {
                     var stoppedByMarker = false
                     var tokenCount = 0
 
+                    var enableThinking = config.enableThinking
+                    if structuredHistory, let thinkingRequest {
+                        let gemma4 = await container.configuration.toolCallFormat == .gemma4
+                        enableThinking = thinkingRequest.resolve(
+                            serverFlag: config.enableThinking, gemma4: gemma4,
+                            hasTools: tools?.isEmpty == false)
+                    }
+
                     func emitText(_ fragment: String) {
                         guard !fragment.isEmpty else { return }
                         emittedOutput += fragment
-                        if config.enableThinking {
+                        if enableThinking {
                             if emittedOutput.contains("<think>") && !emittedOutput.contains("</think>") {
                                 thinkingActive = true
                             } else if emittedOutput.contains("</think>") {
@@ -1049,13 +1074,15 @@ extension InferenceEngine {
                     // actually generates <think> blocks when thinking mode is ON.
                     // Without this kwarg, Qwen3's template defaults to thinking=false
                     // regardless of what the UI toggle shows.
-                    let additionalContext: [String: any Sendable]? = config.enableThinking
+                    let additionalContext: [String: any Sendable]? = enableThinking
                         ? ["enable_thinking": true]
                         : ["enable_thinking": false]
-                    let userInput = UserInput(
-                        messages: mlxMessages,
-                        additionalContext: additionalContext
-                    )
+                    let userInput: UserInput
+                    if let structuredMessages {
+                        userInput = UserInput(chat: structuredMessages, tools: tools, additionalContext: additionalContext)
+                    } else {
+                        userInput = UserInput(messages: mlxMessages, additionalContext: additionalContext)
+                    }
                     let lmInput = try await container.prepare(input: userInput)
                     guard !Task.isCancelled, self.generationQueue.isValid(runID) else { return }
                     
@@ -1100,6 +1127,7 @@ extension InferenceEngine {
                                 modelConfiguration: inlineContext.configuration,
                                 tokenizer: inlineContext.tokenizer,
                                 iterator: iterator,
+                                tools: tools,
                                 toolCallPolicy: generateParams.toolCallPolicy,
                                 reasoningPrimedInside: false
                             )
@@ -1116,6 +1144,7 @@ extension InferenceEngine {
                                 modelConfiguration: inlineContext.configuration,
                                 tokenizer: inlineContext.tokenizer,
                                 iterator: iterator,
+                                tools: tools,
                                 toolCallPolicy: generateParams.toolCallPolicy,
                                 reasoningPrimedInside: false
                             )
@@ -1132,6 +1161,7 @@ extension InferenceEngine {
                                 modelConfiguration: inlineContext.configuration,
                                 tokenizer: inlineContext.tokenizer,
                                 iterator: iterator,
+                                tools: tools,
                                 toolCallPolicy: generateParams.toolCallPolicy,
                                 reasoningPrimedInside: false
                             )
@@ -1158,6 +1188,12 @@ extension InferenceEngine {
                                     self.activeContextTokens = baseTokens + tokenCount
                                 }
 
+                                if structuredHistory {
+                                    // Keep the output bounded while allowing MLX's final
+                                    // info event to report the actual stop reason.
+                                    if tokenCount <= config.maxTokens { emitText(text) }
+                                    continue
+                                }
                                 // Hard-stop constraint for Gemma 2/3 and DeepSeek MoE bounds since MLX fails to parse multi-array JSON eos_token_id manifests.
                                 // Hold any ambiguous stop-marker prefix across chunks so split markers never leak,
                                 // trim at the earliest marker (dropping trailing text), and never yield empty chunks.
@@ -1182,7 +1218,19 @@ extension InferenceEngine {
                                     }
                                     break
                                 }
+                            } else if case .toolCall(let call) = generation {
+                                guard structuredHistory else { continue }
+                                let args = call.function.arguments.mapValues { $0.anyValue }
+                                guard let data = try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys]),
+                                      let json = String(data: data, encoding: .utf8) else { continue }
+                                let wire = BuddyToolCall(
+                                    id: (call.id?.isEmpty == false ? call.id : nil) ?? "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))",
+                                    function: .init(name: call.function.name, arguments: json))
+                                continuation.yield(GenerationToken(text: "", toolCall: wire))
                             } else if case .info(let info) = generation {
+                                if structuredHistory, case .length = info.stopReason {
+                                    continuation.yield(GenerationToken(text: "", finishReason: .length))
+                                }
                                 // `proposedDraftTokens`/`acceptedDraftTokens` are `Int?` as of
                                 // mlx-swift-lm 348ff97 (nil for non-MTP iterators, renamed from
                                 // the previously non-optional `totalDraftTokens`/`acceptedDraftTokens`).

@@ -1,4 +1,3 @@
-import CoreFoundation
 import Foundation
 import HTTPTypes
 import Hummingbird
@@ -69,6 +68,7 @@ private struct SwiftBuddyGenerationOptions: Decodable {
         case temperature, seed, stop, stream
         case responseFormat = "response_format"
         case topP = "top_p", topK = "top_k", minP = "min_p"
+        case repetitionPenalty = "repetition_penalty"
         case maxTokens = "max_tokens", maxCompletionTokens = "max_completion_tokens"
     }
 
@@ -80,6 +80,7 @@ private struct SwiftBuddyGenerationOptions: Decodable {
     let topP: Float?
     let topK: Int?
     let minP: Float?
+    let repetitionPenalty: Double?
     let maxTokens: Int?
     let maxCompletionTokens: Int?
     let seed: Int?
@@ -117,6 +118,9 @@ private struct SwiftBuddyGenerationOptions: Decodable {
             throw InvalidField(name: CodingKeys.minP.rawValue)
         }
         minP = decodedMinP.map(Float.init)
+        // The CLI decodes Double? and converts to Float for GenerateParameters.
+        // Preserve its optional decoding and allow the same numeric range.
+        repetitionPenalty = try values.decodeIfPresent(Double.self, forKey: .repetitionPenalty)
         maxTokens = try decode(Int.self, .maxTokens)
         maxCompletionTokens = try decode(Int.self, .maxCompletionTokens)
         seed = try decode(Int.self, .seed)
@@ -130,6 +134,7 @@ private struct SwiftBuddyGenerationOptions: Decodable {
         if let topP { config.topP = topP }
         if let topK { config.topK = topK }
         if let minP { config.minP = minP }
+        if let repetitionPenalty { config.repetitionPenalty = Float(repetitionPenalty) }
         if let limit = maxTokens ?? maxCompletionTokens { config.maxTokens = limit }
         if let seed { config.seed = UInt64(bitPattern: Int64(seed)) }
     }
@@ -399,6 +404,8 @@ final class ServerManager: ObservableObject {
                     param: error.name.hasPrefix("response_format") ? error.name : nil)
             } catch DecodingError.typeMismatch(_, let context) where context.codingPath.last?.stringValue == "stream" {
                 return swiftBuddyInvalidRequest("Invalid type for 'stream': \(context.debugDescription)", param: "stream")
+            } catch DecodingError.typeMismatch(_, let context) where context.codingPath.last?.stringValue == "repetition_penalty" {
+                return swiftBuddyInvalidRequest("Invalid type for 'repetition_penalty': \(context.debugDescription)", param: "repetition_penalty")
             } catch {
                 return swiftBuddyInvalidRequest("Invalid JSON body")
             }
@@ -466,12 +473,6 @@ final class ServerManager: ObservableObject {
             // 3. Build request config from persisted user defaults + per-request overrides
             var reqConfig = loadConfig()
             options.apply(to: &reqConfig)
-            // OpenAI frequency/presence penalties are accepted for compatibility.
-            // Only the multiplicative repetition_penalty extension overrides this setting.
-            if let number = json["repetition_penalty"] as? NSNumber,
-               CFGetTypeID(number) != CFBooleanGetTypeID() {
-                reqConfig.repetitionPenalty = number.floatValue
-            }
 
             let (state, loadedModelId) = await modelState()
             let modelId = Self.activeModelId(

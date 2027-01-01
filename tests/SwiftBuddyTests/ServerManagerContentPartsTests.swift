@@ -59,25 +59,17 @@ final class ServerManagerContentPartsTests: XCTestCase {
         }
     }
 
-    func testRouterKeepsUnimplementedFieldsCompatible() async throws {
-        for stream in [false, true] {
-            let recorder = GenerationRecorder()
-            let body = #"{"stream":\#(stream),"messages":[],"frequency_penalty":0.5,"presence_penalty":0.4,"repetition_penalty":true}"#
-            let response = try await postCompletion(body, recorder: recorder, repetitionPenalty: 1.27)
-            XCTAssertEqual(response.status, .ok)
-            XCTAssertEqual(try XCTUnwrap(recorder.configs.first).repetitionPenalty, 1.27, accuracy: 0.0001)
-        }
-    }
-
     func testRouterKeepsRepetitionPenaltySeparateFromOpenAIPenalties() async throws {
         let cases: [(fields: String, expected: Float)] = [
             ("", 1.27),
             (#", "frequency_penalty": 0"#, 1.27),
             (#", "frequency_penalty": 0.7, "presence_penalty": 0.4"#, 1.27),
-            (#", "repetition_penalty": true"#, 1.27),
-            (#", "repetition_penalty": false"#, 1.27),
+            (#", "repetition_penalty": null"#, 1.27),
             (#", "repetition_penalty": 0"#, 0),
             (#", "repetition_penalty": 1"#, 1),
+            (#", "repetition_penalty": -1"#, -1),
+            (#", "repetition_penalty": 0.5"#, 0.5),
+            (#", "repetition_penalty": 1e100"#, .infinity),
             (#", "repetition_penalty": 1.42"#, 1.42),
             (#", "frequency_penalty": -0.5, "presence_penalty": 0.2, "repetition_penalty": 1.18"#, 1.18)
         ]
@@ -89,7 +81,45 @@ final class ServerManagerContentPartsTests: XCTestCase {
                 XCTAssertEqual(response.status, .ok, body)
                 let penalties = recorder.penalties
                 XCTAssertEqual(penalties.count, 1, body)
-                XCTAssertEqual(try XCTUnwrap(penalties.first), expected, accuracy: 1e-4, body)
+                let actual = try XCTUnwrap(penalties.first)
+                if expected.isFinite {
+                    XCTAssertEqual(actual, expected, accuracy: 1e-4, body)
+                } else {
+                    XCTAssertEqual(actual, expected, body)
+                }
+            }
+        }
+    }
+
+    func testRouterRejectsInvalidRepetitionPenaltyBeforeGeneration() async throws {
+        // Decode with the CLI's optional Double type to obtain Foundation's exact
+        // debug description for each JSON type on the current OS.
+        struct CLIOption: Decodable {
+            let repetition_penalty: Double?
+        }
+        for stream in [false, true] {
+            for value in ["true", "false", #""1.2""#, "[]", "{}"] {
+                let body = #"{"stream":\#(stream),"messages":[{"role":"user","content":"Hi"}],"repetition_penalty":\#(value)}"#
+                let debugDescription: String
+                do {
+                    _ = try JSONDecoder().decode(CLIOption.self, from: Data(body.utf8))
+                    XCTFail("Expected CLI decoding to reject \(value)")
+                    continue
+                } catch DecodingError.typeMismatch(_, let context) {
+                    XCTAssertEqual(context.codingPath.last?.stringValue, "repetition_penalty")
+                    debugDescription = context.debugDescription
+                }
+                let recorder = GenerationRecorder()
+                let response = try await postCompletion(body, recorder: recorder)
+                XCTAssertEqual(response.status, .badRequest, body)
+                XCTAssertEqual(response.headers[.contentType], "application/json", body)
+                XCTAssertTrue(recorder.calls.isEmpty, body)
+                let payload = try JSONDecoder().decode([String: [String: String]].self,
+                    from: Data(response.body.readableBytesView))
+                XCTAssertEqual(payload, ["error": [
+                    "message": "Invalid type for 'repetition_penalty': \(debugDescription)",
+                    "type": "invalid_request_error", "param": "repetition_penalty"
+                ]], body)
             }
         }
     }

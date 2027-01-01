@@ -250,4 +250,34 @@ final class JSONModeNonStreamingTests: XCTestCase {
         let prose = "\(payload)\n```\nMore text"
         XCTAssertEqual(cleanJSONModeResponse(prose), prose)
     }
+
+    func testScalarFencesRespectQuotedStrings() {
+        let values = ["true", "null", "42", #""literal ``` and \"quote\"""#]
+        for value in values {
+            XCTAssertEqual(cleanJSONModeResponse("```json\n\(value)\n```"), value)
+            XCTAssertEqual(cleanJSONModeResponse("```\n\(value)\n```"), value)
+            XCTAssertEqual(cleanJSONModeResponse("\(value)\n```\n```"), value)
+        }
+        XCTAssertEqual(cleanJSONModeResponse("```true\n```"), "true")
+    }
+
+    func testFencedObjectWithSurroundingJSONFragmentsIsPreserved() {
+        let inputs = [
+            "true\n```json\n{\"a\":1}\n```",
+            "```json\n{\"a\":1}\n```\n\"second\"",
+            "42\n```json\n{\"a\":1}\n```",
+            "```json\n{\"a\":1}\n```\nnull",
+        ]
+        for input in inputs {
+            XCTAssertEqual(cleanJSONModeResponse(input), input)
+        }
+    }
+
+    func testTaggedOpeningAndAmbiguousTwoObjectProseArePreserved() {
+        let tagged = "```json\n{\"a\":1}\n```json\nunfinished"
+        let prose = "```json\n{\"a\":1}\n{\"b\":2}\n```\nDone."
+        XCTAssertEqual(cleanJSONModeResponse(tagged), tagged)
+        XCTAssertEqual(cleanJSONModeResponse(prose), prose)
+        XCTAssertEqual(cleanJSONModeResponse("```json\n{\"a\":1}\n{\"b\":2}\n```"), "{\"b\":2}")
+    }
 }

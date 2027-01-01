@@ -36,6 +36,7 @@ public enum JSONModeSupport {
     /// validated JSON, so backticks inside strings and ambiguous replies remain untouched.
     public static func cleanJSONModeResponse(_ text: String) -> String {
         let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.contains("`") { return dropLeadingHallucinatedObject(s) }
 
         func validJSON(_ value: String) -> Bool {
             (try? JSONSerialization.jsonObject(with: Data(value.utf8), options: [.fragmentsAllowed])) != nil
@@ -69,9 +70,34 @@ public enum JSONModeSupport {
             }
             return nil
         }
-        // Accept one container, or the existing two-object hallucinated-prefix case.
-        func payloadAndRemainder(_ body: Substring) -> (String, Substring)? {
-            guard let end = containerEnd(body) else { return nil }
+        // Find a scalar's boundary without treating backticks in a string as fences.
+        func scalarEnd(_ value: Substring) -> String.Index? {
+            guard let first = value.unicodeScalars.first else { return nil }
+            let scalars = s.unicodeScalars
+            var i = value.startIndex
+            if first == "\"" {
+                i = scalars.index(after: i)
+                var escaped = false
+                while i < value.endIndex {
+                    let ch = scalars[i]
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == "\"" { return scalars.index(after: i) }
+                    i = scalars.index(after: i)
+                }
+                return nil
+            }
+            while i < value.endIndex {
+                let ch = scalars[i]
+                if ch.properties.isWhitespace || ch == "`" { break }
+                i = scalars.index(after: i)
+            }
+            return i == value.startIndex ? nil : i
+        }
+        // Accept one JSON value, or the existing two-object hallucinated-prefix case.
+        func payloadAndRemainder(_ body: Substring) -> (String, Substring, Bool)? {
+            let isContainer = body.first == "{" || body.first == "["
+            guard let end = isContainer ? containerEnd(body) : scalarEnd(body) else { return nil }
             let first = String(body[..<end])
             guard validJSON(first) else { return nil }
             let rest = body[end...].drop(while: \.isWhitespace)
@@ -79,11 +105,13 @@ public enum JSONModeSupport {
                let secondEnd = containerEnd(rest) {
                 let second = String(rest[..<secondEnd])
                 guard validJSON(second) else { return nil }
-                return (second, rest[secondEnd...].drop(while: \.isWhitespace))
+                return (second, rest[secondEnd...].drop(while: \.isWhitespace), true)
             }
-            return (first, rest)
+            return (first, rest, false)
         }
         func plainProse(_ value: Substring) -> Bool {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && validJSON(trimmed) { return false }
             // Permit prose placeholders such as "{you}", but not another JSON value.
             let prose = String(value).replacingOccurrences(
                 of: #"\{[A-Za-z_][A-Za-z0-9_]*\}"#, with: "", options: .regularExpression)
@@ -94,7 +122,11 @@ public enum JSONModeSupport {
             var found = false
             while rest.hasPrefix("```") {
                 found = true
-                rest = rest.dropFirst(3).drop(while: \.isWhitespace)
+                rest = rest.dropFirst(3)
+                guard rest.isEmpty || rest.first?.isWhitespace == true || rest.hasPrefix("```") else {
+                    return nil
+                }
+                rest = rest.drop(while: \.isWhitespace)
             }
             return found ? rest : nil
         }
@@ -105,7 +137,7 @@ public enum JSONModeSupport {
             // A language tag may occupy its own line, or be "json" inline.
             if let newline = body.firstIndex(where: \.isNewline) {
                 let tag = body[..<newline].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !tag.isEmpty && tag.unicodeScalars.allSatisfy({
+                if !tag.isEmpty && !validJSON(tag) && tag.unicodeScalars.allSatisfy({
                     CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_+-")).contains($0)
                 }) {
                     body = body[body.index(after: newline)...]
@@ -118,13 +150,16 @@ public enum JSONModeSupport {
                 }
             }
             body = body.drop(while: \.isWhitespace)
-            if let (payload, rest) = payloadAndRemainder(body) {
-                if let prose = afterClosingFences(rest), plainProse(prose) { return payload }
+            if let (payload, rest, droppedPrefix) = payloadAndRemainder(body) {
+                if let prose = afterClosingFences(rest), plainProse(prose),
+                   !droppedPrefix || (opening.lowerBound == s.startIndex && prose.isEmpty) {
+                    return payload
+                }
                 if rest.isEmpty && opening.lowerBound == s.startIndex { return payload }
             }
         }
         // A template may have consumed the opening fence.
-        if let (payload, rest) = payloadAndRemainder(s[...]),
+        if let (payload, rest, _) = payloadAndRemainder(s[...]),
            let tail = afterClosingFences(rest), tail.isEmpty {
             return payload
         }

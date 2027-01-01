@@ -32,8 +32,8 @@ public enum JSONModeSupport {
         return trimmed
     }
 
-    /// Cleans a complete non-streaming JSON-mode reply. Fence removal is restricted to
-    /// validated JSON, so backticks inside strings and ambiguous replies remain untouched.
+    /// Cleans a non-streaming JSON-mode reply. A leading fence can also wrap an
+    /// unfinished container when generation stops at the token limit.
     public static func cleanJSONModeResponse(_ text: String) -> String {
         let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !s.contains("`") { return dropLeadingHallucinatedObject(s) }
@@ -69,6 +69,33 @@ public enum JSONModeSupport {
                 i = scalars.index(after: i)
             }
             return nil
+        }
+        // A truncated container must still have matching delimiters so far. Reject
+        // fences outside strings and raw newlines inside strings as ambiguous.
+        func unfinishedContainer(_ value: Substring) -> Bool {
+            guard value.first == "{" || value.first == "[" else { return false }
+            var stack: [Unicode.Scalar] = []
+            var inString = false
+            var escaped = false
+            for ch in value.unicodeScalars {
+                if inString {
+                    if ch.value < 0x20 { return false }
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == "\"" { inString = false }
+                } else {
+                    switch ch {
+                    case "`": return false
+                    case "\"": inString = true
+                    case "{": stack.append("}")
+                    case "[": stack.append("]")
+                    case "}", "]":
+                        guard stack.popLast() == ch, !stack.isEmpty else { return false }
+                    default: break
+                    }
+                }
+            }
+            return !stack.isEmpty
         }
         // Find a scalar's boundary without treating backticks in a string as fences.
         func scalarEnd(_ value: Substring) -> String.Index? {
@@ -177,6 +204,11 @@ public enum JSONModeSupport {
                     return payload
                 }
                 if rest.isEmpty && opening.lowerBound == s.startIndex { return payload }
+            }
+            // Only a fence at the start may be removed without a complete value.
+            if opening.lowerBound == s.startIndex && unfinishedContainer(body) {
+                let trailingWhitespace = text.reversed().prefix(while: \.isWhitespace).reversed()
+                return String(body) + String(trailingWhitespace)
             }
         }
         // A template may have consumed the opening fence.

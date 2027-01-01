@@ -284,4 +284,27 @@ final class JSONModeNonStreamingTests: XCTestCase {
         XCTAssertEqual(cleanJSONModeResponse(prose), prose)
         XCTAssertEqual(cleanJSONModeResponse("```json\n{\"a\":1}\n{\"b\":2}\n```"), "{\"b\":2}")
     }
+
+    func testUnfinishedFencedObjectInNonStreamingResponse() async throws {
+        // The handler can report a natural stop even when the model stopped mid-object.
+        let payload = "{\n  \"city\": \"Paris\",\n  \"country\": \"France\",\n  \"population\": "
+        let result = try await respond(text: "```json\n" + payload)
+        XCTAssertEqual(result.content, payload)
+        let withTicks = "{\"snippet\":\"```swift"
+        XCTAssertEqual(cleanJSONModeResponse("```json\n" + withTicks), withTicks)
+    }
+
+    func testUnfinishedFenceCleanupPreservesAmbiguousReplies() {
+        let inputs = [
+            "Note:\n```json\n{\"a\":",
+            "```json\n{\"a\": ]",
+            "```json\n{\"a\": 1, }",
+            "```json\n{\"a\": 1}\n```json\nunfinished",
+            "```json\n{\"a\":\n```json\nunfinished",
+            "```json\n{\"a\": \"unfinished\n```json\nunfinished",
+        ]
+        for input in inputs {
+            XCTAssertEqual(cleanJSONModeResponse(input), input)
+        }
+    }
 }

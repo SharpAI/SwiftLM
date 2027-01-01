@@ -214,9 +214,10 @@ final class ServerManagerSSECancellationTests: XCTestCase {
         }
         let payloads = try await awaitWithTimeout(readerTask, label: "normal SSE completion readerTask")
 
-        XCTAssertEqual(payloads.count, 3)
+        XCTAssertEqual(payloads.count, 4)
         XCTAssertTrue(payloads[0].contains(#""content":"hi \"there\"\n""#))
         XCTAssertTrue(payloads[1].contains(#""content":"done""#))
-        XCTAssertEqual(payloads[2], "data: [DONE]\n\n")
+        XCTAssertTrue(payloads[2].contains(#""finish_reason":"stop""#))
+        XCTAssertEqual(payloads[3], "data: [DONE]\n\n")
     }
 }

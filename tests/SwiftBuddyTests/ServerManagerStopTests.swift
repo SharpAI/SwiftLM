@@ -76,7 +76,7 @@ final class ServerManagerStopTests: XCTestCase {
             if choice["finish_reason"] as? String == "stop" { stopCount += 1 }
             result += (choice["delta"] as? [String: Any])?["content"] as? String ?? ""
         }
-        XCTAssertEqual(stopCount, stopped ? 1 : 0)
+        XCTAssertEqual(stopCount, 1)
         return result
     }
 

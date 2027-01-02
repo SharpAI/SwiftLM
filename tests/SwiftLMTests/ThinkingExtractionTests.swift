@@ -182,6 +182,14 @@ final class ThinkingExtractionTests: XCTestCase {
         return (message["reasoning_content"] as? String, message["content"] as? String)
     }
 
+    func testHandleChatNonStreamingCollectsMultipleThinkingBlocks() async throws {
+        let result = try await nonStreamingMessage(
+            for: "<think>first</think><thinking>second</thinking>AB",
+            thinkingPreOpened: true)
+        XCTAssertEqual(result.reasoning, "firstsecond")
+        XCTAssertEqual(result.content, "AB")
+    }
+
     func testHandleChatNonStreamingReturnsExpectedReasoningAndContent() async throws {
         let selfOpened = try await nonStreamingMessage(
             for: "<think>step 1</think>\nSee <thinking> and </thinking>.",

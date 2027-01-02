@@ -3967,6 +3967,8 @@ struct ThinkingStateTracker {
     private(set) var phase: Phase = .responding
     private var buffer = ""  // accumulates chars looking for tag boundaries
     private var atStart = true
+    private var completedBlock = false
+    private var answerStarted = false
     static let thoughtPrefix = "thought\n"
 
     /// Opening/closing tag spellings, longest-first so `<thinking>` is preferred
@@ -4018,6 +4020,28 @@ struct ThinkingStateTracker {
     mutating func process(_ text: String) -> (reasoning: String, content: String) {
         buffer += text
 
+        // A template can already have opened the block while the model repeats
+        // its opener. Consume it only at the start of the generated text. Wait
+        // for split or ambiguous markers before treating them as reasoning.
+        if atStart && phase == .thinking && !buffer.isEmpty {
+            if Self.openTags.contains(where: { $0.hasPrefix(buffer) })
+                && !Self.openTags.contains(buffer)
+            {
+                return ("", "")
+            }
+            if let range = Self.firstRange(in: buffer, of: Self.openTags),
+               range.lowerBound == buffer.startIndex
+            {
+                if range.upperBound == buffer.endIndex,
+                   Self.isProperPrefixOfTag(buffer[range], in: Self.openTags)
+                {
+                    return ("", "")
+                }
+                buffer.removeSubrange(range)
+                atStart = false
+            }
+        }
+
         // Gemma can emit a bare thought marker. Unlike openTags it only
         // counts at the very start, even if it spans several chunks.
         if atStart && !buffer.isEmpty {
@@ -4036,10 +4060,24 @@ struct ThinkingStateTracker {
         while !buffer.isEmpty {
             switch phase {
             case .responding:
+                // Once visible answer prose starts, tag examples in that prose
+                // remain literal. Consecutive thinking blocks can still follow
+                // each other with whitespace between them.
+                if completedBlock && answerStarted {
+                    content += buffer
+                    buffer = ""
+                    continue
+                }
                 let startRange = Self.firstRange(in: buffer, of: Self.openTags)
                 if let range = startRange {
-                    // Flush text before the tag as response content
-                    content += String(buffer[buffer.startIndex..<range.lowerBound])
+                    let leading = buffer[buffer.startIndex..<range.lowerBound]
+                    if completedBlock && !leading.allSatisfy({ $0.isWhitespace }) {
+                        content += buffer
+                        buffer = ""
+                        answerStarted = true
+                        continue
+                    }
+                    content += String(leading)
                     // If the matched tag reaches the buffer boundary and is a proper prefix
                     // of a longer tag (e.g. `<|channel>thought` before `\n` on Gemma 4),
                     // hold only the tag for the next chunk so a trailing `\n` is consumed
@@ -4056,6 +4094,9 @@ struct ThinkingStateTracker {
                     // Partial tag — hold in buffer until we know more
                     return (reasoning, content)
                 } else {
+                    if completedBlock && !buffer.allSatisfy({ $0.isWhitespace }) {
+                        answerStarted = true
+                    }
                     content += buffer
                     buffer = ""
                 }
@@ -4072,6 +4113,7 @@ struct ThinkingStateTracker {
                     }
                     buffer.removeSubrange(buffer.startIndex..<range.upperBound)
                     phase = .responding
+                    completedBlock = true
                 } else if isSuffixOfTag(buffer, tags: Self.closeTags) {
                     // Partial closing tag — hold in buffer
                     return (reasoning, content)
@@ -4095,10 +4137,14 @@ struct ThinkingStateTracker {
     mutating func flush() -> (reasoning: String, content: String) {
         defer { buffer = "" }
         guard !buffer.isEmpty else { return ("", "") }
+        if atStart && phase == .thinking && Self.openTags.contains(buffer) {
+            atStart = false
+            return ("", "")
+        }
         atStart = false  // A tool call can flush a partial "thought" prefix before more text arrives.
         switch phase {
         case .responding:
-            if Self.openTags.contains(buffer) {
+            if !answerStarted && Self.openTags.contains(buffer) {
                 phase = .thinking
                 return ("", "")
             }
@@ -4808,47 +4854,57 @@ func handleChatNonStreaming(
 ///   at the end of the prompt, so `text` starts *inside* the block with no opening tag
 ///   of its own (issue #108). Everything up to the first closing tag is reasoning.
 func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (String?, String) {
-    // Prefix-only Gemma-style `thought\n` sits at `startIndex`, so when anchored it
-    // always precedes any `<...>` tag that might appear later in the reply.
-    let startTag = text.range(of: ThinkingStateTracker.thoughtPrefix, options: .anchored)
+    // An implicit opening belongs to the first block only. If the model
+    // repeats the opener at offset zero, consume it as an explicit opening.
+    let firstOpen = text.range(of: ThinkingStateTracker.thoughtPrefix, options: .anchored)
         ?? ThinkingStateTracker.firstRange(in: text, of: ThinkingStateTracker.openTags)
+    var position = text.startIndex
+    var reasoning = ""
+    var content = ""
 
-    // Template pre-opened the block. Only a tag at the very start means the model
-    // re-emitted its own opening tag; a tag further in is the model *talking about* one
-    // from inside its reasoning, and deferring to the tag path there silently discarded
-    // everything before it. This matches the streaming tracker, which stays in the
-    // thinking phase until a closing tag.
-    if alreadyOpen, startTag.map({ $0.lowerBound != text.startIndex }) ?? true {
-        guard let endRange = ThinkingStateTracker.firstRange(
-            in: text, of: ThinkingStateTracker.closeTags)
-        else {
-            // Still thinking when generation stopped — no response content yet.
+    if alreadyOpen, firstOpen.map({ $0.lowerBound != text.startIndex }) ?? true {
+        guard let close = ThinkingStateTracker.firstRange(in: text, of: ThinkingStateTracker.closeTags) else {
             return (text.isEmpty ? nil : text, "")
         }
-        let thinking = String(text[text.startIndex..<endRange.lowerBound])
-        let remaining = String(text[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (thinking.isEmpty ? nil : thinking, remaining)
+        reasoning += String(text[..<close.lowerBound])
+        position = close.upperBound
     }
 
-    guard let startRange = startTag else {
-        return (nil, text)
+    var hasExtracted = alreadyOpen && position != text.startIndex
+    while position < text.endIndex {
+        let open: Range<String.Index>?
+        if position == text.startIndex {
+            open = firstOpen
+        } else {
+            open = ThinkingStateTracker.firstRange(
+                in: text, of: ThinkingStateTracker.openTags, range: position..<text.endIndex)
+        }
+        guard let open else {
+            content += String(text[position...])
+            break
+        }
+        if hasExtracted && !text[position..<open.lowerBound].allSatisfy({ $0.isWhitespace }) {
+            content += String(text[position...])
+            break
+        }
+        if let close = ThinkingStateTracker.firstRange(
+            in: text, of: ThinkingStateTracker.closeTags, range: open.upperBound..<text.endIndex)
+        {
+            content += String(text[position..<open.lowerBound])
+            reasoning += String(text[open.upperBound..<close.lowerBound])
+            position = close.upperBound
+            hasExtracted = true
+        } else {
+            // An opener before visible answer prose starts an unfinished
+            // thinking block, including when generation ends immediately.
+            content += String(text[position..<open.lowerBound])
+            reasoning += String(text[open.upperBound...])
+            hasExtracted = true
+            break
+        }
     }
-
-    let leading = text[text.startIndex..<startRange.lowerBound]
-    guard let endRange = ThinkingStateTracker.firstRange(
-        in: text,
-        of: ThinkingStateTracker.closeTags,
-        range: startRange.upperBound..<text.endIndex)
-    else {
-        // Unclosed thinking block (still thinking when stopped)
-        let thinking = String(text[startRange.upperBound...])
-        let remaining = String(leading).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (thinking.isEmpty ? nil : thinking, remaining)
-    }
-    let thinking = String(text[startRange.upperBound..<endRange.lowerBound])
-    let trailing = text[endRange.upperBound...]
-    let remaining = (String(leading) + String(trailing)).trimmingCharacters(in: .whitespacesAndNewlines)
-    return (thinking.isEmpty ? nil : thinking, remaining)
+    guard hasExtracted else { return (nil, text) }
+    return (reasoning.isEmpty ? nil : reasoning, content.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
 // ── Text Completions Handler ─────────────────────────────────────────────────

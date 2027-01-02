@@ -222,6 +222,31 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(prose.content, "the next thought\ncontinues")
     }
 
+    /// Exercise the real SSE handler at every split, including a natural EOF
+    /// without an info event, against the non-streaming extraction contract.
+    func testThinkingParityForRepeatedOpenersAndMultipleBlocks() async throws {
+        let cases: [(String, Bool, String, String)] = [
+            ("<think>first</think><thinking>second</thinking>AB", true, "firstsecond", "AB"),
+            ("<|channel>thought\nplan<channel|>answer", true, "plan", "answer"),
+            ("thought\nplan<channel|>answer", false, "plan", "answer"),
+            ("<think>first</think>See <thinking> and </thinking>.", false, "first", "See <thinking> and </thinking>."),
+            ("<think>first</think>answer <think>literal", false, "first", "answer <think>literal"),
+            ("<think>unfinished </", true, "unfinished </", ""),
+        ]
+        for (text, preOpened, expectedReasoning, expectedContent) in cases {
+            let extracted = extractThinkingBlock(from: text, alreadyOpen: preOpened)
+            XCTAssertEqual(extracted.0 ?? "", expectedReasoning, text)
+            XCTAssertEqual(extracted.1, expectedContent, text)
+            for split in text.indices {
+                let chunks = [String(text[..<split]), String(text[split...])]
+                let events = chunks.enumerated().map { Generation.chunk($0.element, tokenId: $0.offset + 1) }
+                let result = try await streamDeltas(for: events, thinkingPreOpened: preOpened)
+                XCTAssertEqual(result.reasoning, expectedReasoning, "\(text) at \(split)")
+                XCTAssertEqual(result.content, expectedContent, "\(text) at \(split)")
+            }
+        }
+    }
+
     // MARK: - Split prefix-of-longer-tag handling (Gemma 4 `<|channel>thought` + `\n`)
 
     /// Gemma 4 tokenizes `<|channel>thought\n` across chunk boundaries (`<|channel>`,

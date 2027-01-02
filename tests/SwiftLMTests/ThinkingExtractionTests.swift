@@ -189,6 +189,13 @@ final class ThinkingExtractionTests: XCTestCase {
         XCTAssertEqual(result.1, "See <thinking> and </thinking>.Answer")
     }
 
+    func testIncompleteChannelExampleAfterLiteralXMLStaysVisible() {
+        let result = extractThinkingBlock(
+            from: "<think>first</think>See <thinking> and </thinking>.<|channel>thought\nunfinished")
+        XCTAssertEqual(result.0, "first")
+        XCTAssertEqual(result.1, "See <thinking> and </thinking>.<|channel>thought\nunfinished")
+    }
+
     func testHandleChatNonStreamingCollectsMultipleThinkingBlocks() async throws {
         let result = try await nonStreamingMessage(
             for: "<think>first</think><thinking>second</thinking>AB",

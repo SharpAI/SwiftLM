@@ -4849,6 +4849,24 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
         position = close.upperBound
     }
 
+    // A channel marker in visible prose is only a control block when
+    // its own channel closure appears before another channel opener.
+    func nextClosedChannel(from start: String.Index) -> Range<String.Index>? {
+        var cursor = start
+        while let candidate = ThinkingStateTracker.firstRange(
+            in: text, of: ["<|channel>thought\n", "<|channel>thought"],
+            range: cursor..<text.endIndex)
+        {
+            let close = text.range(of: "<channel|>", range: candidate.upperBound..<text.endIndex)
+            let next = text.range(of: "<|channel>thought", range: candidate.upperBound..<text.endIndex)
+            if let close, next.map({ close.lowerBound < $0.lowerBound }) ?? true {
+                return candidate
+            }
+            cursor = candidate.upperBound
+        }
+        return nil
+    }
+
     var hasExtracted = alreadyOpen && position != text.startIndex
     while position < text.endIndex {
         let open: Range<String.Index>?
@@ -4865,15 +4883,11 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
         // XML-like tags in visible prose may be examples. The Gemma
         // channel opener is an explicit protocol marker, even after prose.
         let isChannelMarker = text[open].hasPrefix("<|channel>thought")
-        if hasExtracted && !isChannelMarker
-            && !text[position..<open.lowerBound].allSatisfy({ $0.isWhitespace })
-        {
-            // Keep the XML example in the answer while still looking for
-            // a later explicit channel marker.
-            if let channel = ThinkingStateTracker.firstRange(
-                in: text, of: ["<|channel>thought\n", "<|channel>thought"],
-                range: open.upperBound..<text.endIndex)
-            {
+        if hasExtracted && !text[position..<open.lowerBound].allSatisfy({ $0.isWhitespace }) {
+            // Preserve literal XML or incomplete channel examples in prose.
+            // Continue only at a channel marker with its own closing delimiter.
+            let searchStart = isChannelMarker ? open.lowerBound : open.upperBound
+            if let channel = nextClosedChannel(from: searchStart) {
                 content += String(text[position..<channel.lowerBound])
                 position = channel.lowerBound
                 continue

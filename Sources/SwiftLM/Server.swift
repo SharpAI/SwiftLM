@@ -3967,8 +3967,6 @@ struct ThinkingStateTracker {
     private(set) var phase: Phase = .responding
     private var buffer = ""  // accumulates chars looking for tag boundaries
     private var atStart = true
-    private var completedBlock = false
-    private var answerStarted = false
     static let thoughtPrefix = "thought\n"
 
     /// Opening/closing tag spellings, longest-first so `<thinking>` is preferred
@@ -4060,24 +4058,9 @@ struct ThinkingStateTracker {
         while !buffer.isEmpty {
             switch phase {
             case .responding:
-                // Once visible answer prose starts, tag examples in that prose
-                // remain literal. Consecutive thinking blocks can still follow
-                // each other with whitespace between them.
-                if completedBlock && answerStarted {
-                    content += buffer
-                    buffer = ""
-                    continue
-                }
                 let startRange = Self.firstRange(in: buffer, of: Self.openTags)
                 if let range = startRange {
-                    let leading = buffer[buffer.startIndex..<range.lowerBound]
-                    if completedBlock && !leading.allSatisfy({ $0.isWhitespace }) {
-                        content += buffer
-                        buffer = ""
-                        answerStarted = true
-                        continue
-                    }
-                    content += String(leading)
+                    content += String(buffer[buffer.startIndex..<range.lowerBound])
                     // If the matched tag reaches the buffer boundary and is a proper prefix
                     // of a longer tag (e.g. `<|channel>thought` before `\n` on Gemma 4),
                     // hold only the tag for the next chunk so a trailing `\n` is consumed
@@ -4094,9 +4077,6 @@ struct ThinkingStateTracker {
                     // Partial tag — hold in buffer until we know more
                     return (reasoning, content)
                 } else {
-                    if completedBlock && !buffer.allSatisfy({ $0.isWhitespace }) {
-                        answerStarted = true
-                    }
                     content += buffer
                     buffer = ""
                 }
@@ -4113,7 +4093,6 @@ struct ThinkingStateTracker {
                     }
                     buffer.removeSubrange(buffer.startIndex..<range.upperBound)
                     phase = .responding
-                    completedBlock = true
                 } else if isSuffixOfTag(buffer, tags: Self.closeTags) {
                     // Partial closing tag — hold in buffer
                     return (reasoning, content)
@@ -4144,18 +4123,14 @@ struct ThinkingStateTracker {
         atStart = false  // A tool call can flush a partial "thought" prefix before more text arrives.
         switch phase {
         case .responding:
-            if !answerStarted && Self.openTags.contains(buffer) {
+            if Self.openTags.contains(buffer) {
                 phase = .thinking
                 return ("", "")
-            }
-            if completedBlock && !buffer.allSatisfy({ $0.isWhitespace }) {
-                answerStarted = true
             }
             return ("", buffer)
         case .thinking:
             if Self.closeTags.contains(buffer) {
                 phase = .responding
-                completedBlock = true
                 return ("", "")
             }
             return (buffer, "")

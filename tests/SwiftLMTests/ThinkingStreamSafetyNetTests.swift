@@ -222,16 +222,13 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(prose.content, "the next thought\ncontinues")
     }
 
-    func testFlushAtToolBoundaryPreservesVisibleAnswerState() {
-        var tracker = ThinkingStateTracker()
-        let first = tracker.process("<think>plan</think>answer <")
-        XCTAssertEqual(first.reasoning, "plan")
-        let flushed = tracker.flush()
-        XCTAssertEqual(first.content + flushed.content, "answer <")
-        let next = tracker.process("<think>example</think>")
-        let tail = tracker.flush()
-        XCTAssertEqual(next.reasoning + tail.reasoning, "")
-        XCTAssertEqual(next.content + tail.content, "<think>example</think>")
+    func testStreamingContinuesToRouteInterleavedThinking() async throws {
+        let result = try await streamDeltas(for: [
+            .chunk("<think>draft</think>Checking…", tokenId: 1),
+            .chunk("<think>private second pass</think>Answer", tokenId: 2),
+        ])
+        XCTAssertEqual(result.reasoning, "draftprivate second pass")
+        XCTAssertEqual(result.content, "Checking…Answer")
     }
 
     /// Exercise the real SSE handler at every split, including a natural EOF
@@ -241,8 +238,6 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
             ("<think>first</think><thinking>second</thinking>AB", true, "firstsecond", "AB"),
             ("<|channel>thought\nplan<channel|>answer", true, "plan", "answer"),
             ("thought\nplan<channel|>answer", false, "plan", "answer"),
-            ("<think>first</think>See <thinking> and </thinking>.", false, "first", "See <thinking> and </thinking>."),
-            ("<think>first</think>answer <think>literal", false, "first", "answer <think>literal"),
             ("<think>unfinished </", true, "unfinished </", ""),
         ]
         for (text, preOpened, expectedReasoning, expectedContent) in cases {

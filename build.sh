@@ -89,6 +89,7 @@ if [ -z "$BUILT" ]; then
     echo "❌ Failed to build mlx.metallib. Check cmake output above."
     exit 1
 fi
+bash scripts/local-metallib-stamp.sh write "$MLX_SRC" "$BUILT" "$METALLIB_BUILD_DIR/.swiftlm-metallib-stamp"
 cp "$BUILT" "$METALLIB_DEST/mlx.metallib"
 cp "$BUILT" "$METALLIB_DEST/default.metallib"
 echo "✅ Built and copied mlx.metallib + default.metallib to $METALLIB_DEST/"

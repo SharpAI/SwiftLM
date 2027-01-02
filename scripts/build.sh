@@ -58,6 +58,15 @@ fi
 
 popd > /dev/null
 
+# Identify the same output selected below and bind it to this source tree.
+BUILT="$METALLIB_BUILD_DIR/lib/mlx.metallib"
+[ -f "$BUILT" ] || BUILT="$METALLIB_BUILD_DIR/mlx.metallib"
+if [ ! -f "$BUILT" ]; then
+    BUILT=$(find "$METALLIB_BUILD_DIR" -name mlx.metallib | head -1)
+fi
+[ -n "$BUILT" ] || { echo "error: failed to build mlx.metallib" >&2; exit 1; }
+bash scripts/local-metallib-stamp.sh write "$MLX_SRC" "$BUILT" "$METALLIB_BUILD_DIR/.swiftlm-metallib-stamp"
+
 # Copy the freshly built metallib next to the binary, explicitly naming it default.metallib for mlx-c
 mkdir -p "$METALLIB_DEST"
 if [ -f "$METALLIB_BUILD_DIR/lib/mlx.metallib" ]; then

@@ -28,7 +28,7 @@ cat >"$v/bin/pip" <<'PIP'
 echo "$*" >>"$STUB_LOG"
 echo "pip chatter on stdout"
 v=$(cd "$(dirname "$0")/.." && pwd); req="${!#}"; ver="${STUB_METAL_VER:-${req#mlx==}}"
-mkdir -p "$v/lib/site-packages/mlx_metal-$ver.dist-info" "$v/lib/site-packages/mlx/lib"
+mkdir -p "$v/lib/site-packages/mlx-$ver.dist-info" "$v/lib/site-packages/mlx_metal-$ver.dist-info" "$v/lib/site-packages/mlx/lib"
 [ -n "${STUB_NO_LIB:-}" ] || echo lib >"$v/lib/site-packages/mlx/lib/mlx.metallib"
 PIP
 chmod +x "$v/bin/pip"
@@ -57,4 +57,4 @@ for pair in ci.yml:2 release.yml:1 benchmark.yml:1; do
 done
 
 echo "ci-mlx-metallib: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ]
+[ "$FAIL" -eq 0 ] && bash "$REPO_ROOT/tests/test-local-metallib.sh"

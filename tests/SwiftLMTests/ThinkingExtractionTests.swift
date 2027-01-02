@@ -182,6 +182,13 @@ final class ThinkingExtractionTests: XCTestCase {
         return (message["reasoning_content"] as? String, message["content"] as? String)
     }
 
+    func testLiteralXMLExampleDoesNotHideLaterChannelBlock() {
+        let result = extractThinkingBlock(
+            from: "<think>first</think>See <thinking> and </thinking>.<|channel>thought\nsecond<channel|>Answer")
+        XCTAssertEqual(result.0, "firstsecond")
+        XCTAssertEqual(result.1, "See <thinking> and </thinking>.Answer")
+    }
+
     func testHandleChatNonStreamingCollectsMultipleThinkingBlocks() async throws {
         let result = try await nonStreamingMessage(
             for: "<think>first</think><thinking>second</thinking>AB",

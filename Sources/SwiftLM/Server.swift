@@ -4868,6 +4868,16 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
         if hasExtracted && !isChannelMarker
             && !text[position..<open.lowerBound].allSatisfy({ $0.isWhitespace })
         {
+            // Keep the XML example in the answer while still looking for
+            // a later explicit channel marker.
+            if let channel = ThinkingStateTracker.firstRange(
+                in: text, of: ["<|channel>thought\n", "<|channel>thought"],
+                range: open.upperBound..<text.endIndex)
+            {
+                content += String(text[position..<channel.lowerBound])
+                position = channel.lowerBound
+                continue
+            }
             content += String(text[position...])
             break
         }

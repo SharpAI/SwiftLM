@@ -1,3 +1,4 @@
+import MLXInferenceCore
 import XCTest
 import Foundation
 @testable import SwiftLM

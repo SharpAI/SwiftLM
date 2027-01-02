@@ -3973,6 +3973,18 @@ struct ThinkingStateTracker {
     /// over the `<think>` prefix when both could match.
     static let openTags = ["<thinking>", "<think>", "<|channel>thought\n", "<|channel>thought"]
     static let closeTags = ["</thinking>", "</think>", "<channel|>"]
+    // Non-streaming scans use a single alternation per boundary, avoiding
+    // a full suffix scan for each spelling when a response has many blocks.
+    static let openPattern = try! Regex(#"<thinking>|<think>|<\|channel>thought\n|<\|channel>thought"#)
+    static let closePattern = try! Regex(#"</thinking>|</think>|<channel\|>"#)
+
+    static func nonStreamingOpen(in text: Substring) -> Range<String.Index>? {
+        openPattern.firstMatch(in: text)?.range
+    }
+
+    static func nonStreamingClose(in text: Substring) -> Range<String.Index>? {
+        closePattern.firstMatch(in: text)?.range
+    }
 
     /// - Parameter startInThinking: true when the chat template already emitted an
     ///   unclosed opening tag at the end of the prompt, so the model's first token
@@ -4836,13 +4848,13 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
     // An implicit opening belongs to the first block only. If the model
     // repeats the opener at offset zero, consume it as an explicit opening.
     let firstOpen = text.range(of: ThinkingStateTracker.thoughtPrefix, options: .anchored)
-        ?? ThinkingStateTracker.firstRange(in: text, of: ThinkingStateTracker.openTags)
+        ?? ThinkingStateTracker.nonStreamingOpen(in: text[...])
     var position = text.startIndex
     var reasoning = ""
     var content = ""
 
     if alreadyOpen, firstOpen.map({ $0.lowerBound != text.startIndex }) ?? true {
-        guard let close = ThinkingStateTracker.firstRange(in: text, of: ThinkingStateTracker.closeTags) else {
+        guard let close = ThinkingStateTracker.nonStreamingClose(in: text[...]) else {
             return (text.isEmpty ? nil : text, "")
         }
         reasoning += String(text[..<close.lowerBound])
@@ -4875,8 +4887,7 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
         if position == text.startIndex {
             open = firstOpen
         } else {
-            open = ThinkingStateTracker.firstRange(
-                in: text, of: ThinkingStateTracker.openTags, range: position..<text.endIndex)
+            open = ThinkingStateTracker.nonStreamingOpen(in: text[position...])
         }
         guard let open else {
             content += String(text[position...])
@@ -4898,9 +4909,7 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
             content += String(text[position...])
             break
         }
-        if let close = ThinkingStateTracker.firstRange(
-            in: text, of: ThinkingStateTracker.closeTags, range: open.upperBound..<text.endIndex)
-        {
+        if let close = ThinkingStateTracker.nonStreamingClose(in: text[open.upperBound...]) {
             content += String(text[position..<open.lowerBound])
             reasoning += String(text[open.upperBound..<close.lowerBound])
             position = close.upperBound

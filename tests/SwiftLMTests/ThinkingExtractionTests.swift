@@ -189,6 +189,13 @@ final class ThinkingExtractionTests: XCTestCase {
         XCTAssertEqual(result.1, "See <thinking> and </thinking>.Answer")
     }
 
+    func testManyConsecutiveThinkingBlocks() {
+        let text = String(repeating: "<think>x</think>", count: 128) + "answer"
+        let result = extractThinkingBlock(from: text)
+        XCTAssertEqual(result.0, String(repeating: "x", count: 128))
+        XCTAssertEqual(result.1, "answer")
+    }
+
     func testLaterChannelUsesItsOwnClosingDelimiter() {
         let result = extractThinkingBlock(
             from: "<think>first</think>Visible<|channel>thought\nsecond </think> still private<channel|>Answer")

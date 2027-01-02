@@ -1,59 +1,47 @@
 #!/usr/bin/env bash
-# install-test-metallib.sh — put mlx.metallib where the test bundles can find it.
-#
-# MLX aborts the process when it cannot load its Metal library, so without this a bare
-# `swift test` dies on the first test that touches MLX — in practice the second test of
-# the run, leaving ~250 tests unexecuted while the output still looks like a normal
-# (short) pass. CI does this inline; this script is the same step for local use.
-#
-# Usage: scripts/install-test-metallib.sh [debug|release]   (default: both, if present)
-
+# Install the matching MLX library into legacy SwiftPM test products.
+# Usage: scripts/install-test-metallib.sh [debug|release] (default: both)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+case "${1:-}" in
+    "") CONFIGS=(debug release) ;;
+    debug|release) CONFIGS=("$1") ;;
+    *) echo "usage: $0 [debug|release]" >&2; exit 64 ;;
+esac
+[ $# -le 1 ] || { echo "usage: $0 [debug|release]" >&2; exit 64; }
 
-# Swift 6.4+ (Xcode 27) builds into .build/out/ and embeds default.metallib in
-# mlx-swift_Cmlx.bundle inside every .xctest, so there is nothing to install. Copying a
-# metallib into <bundle>.xctest/Contents/MacOS there invalidates the bundle signature and
-# the next incremental build fails at CodeSign. Older toolchains (Swift 6.2 / Xcode 26, the
-# layout CI uses: .build/arm64-apple-macosx/) do not embed one and still need the copy below.
+# Swift 6.4 embeds the library; copying into signed bundles breaks incremental builds.
 if [ -d .build/out ]; then
     bash scripts/check-metal-toolchain.sh
-    echo "Swift 6.4+ build layout: metallib is embedded in the test bundles, nothing to install."
+    echo "Swift 6.4+ build layout: metallib is embedded, nothing to install."
     exit 0
 fi
-
-CONFIGS=("${1:-debug release}")
-
-find_metallib() {
-    # 1. Already built by build.sh
-    for candidate in .build/release/mlx.metallib .build/*/release/mlx.metallib .build/*/release/default.metallib default.metallib; do
-        [ -f "$candidate" ] && { echo "$candidate"; return 0; }
-    done
-    # 2. From the mlx Python wheel, as CI does
-    local venv="${TMPDIR:-/tmp}/swiftlm_mlx_venv"
-    if [ ! -f "$venv"/lib/python*/site-packages/mlx/lib/mlx.metallib ]; then
-        echo "Fetching mlx.metallib from the mlx wheel…" >&2
-        python3 -m venv "$venv" >&2
-        "$venv/bin/pip" install --quiet mlx >&2
-    fi
-    ls "$venv"/lib/python*/site-packages/mlx/lib/mlx.metallib 2>/dev/null | head -1
-}
-
-METALLIB="$(find_metallib)"
-[ -n "$METALLIB" ] && [ -f "$METALLIB" ] || { echo "error: could not obtain mlx.metallib" >&2; exit 1; }
+[ -d .build ] || { echo "error: run swift build --build-tests first" >&2; exit 1; }
+METALLIB=$(bash scripts/local-test-metallib.sh)
 echo "Using $METALLIB"
-
-INSTALLED=0
-# Next to the built products, and inside every .xctest bundle — MLX looks for a metallib
-# colocated with the running binary, which for tests is inside the bundle.
+copy_lib() {
+    local dest="$1"
+    [ ! -d "$dest" ] || { echo "error: destination is a directory: $dest" >&2; return 1; }
+    if [ ! "$METALLIB" -ef "$dest" ]; then
+        # Replace the directory entry rather than following an old symlink.
+        local tmp
+        tmp=$(mktemp "${dest}.XXXXXX")
+        if cp -p "$METALLIB" "$tmp" && mv -f "$tmp" "$dest"; then :; else rm -f "$tmp"; return 1; fi
+    fi
+}
+installed=0
+for config in "${CONFIGS[@]}"; do
+    for dir in .build/*/"$config" .build/"$config"; do
+        [ -d "$dir" ] || continue
+        copy_lib "$dir/mlx.metallib"
+        copy_lib "$dir/default.metallib"
+        installed=$((installed + 1))
+    done
+done
 while IFS= read -r dir; do
-    cp "$METALLIB" "$dir/mlx.metallib"
-    cp "$METALLIB" "$dir/default.metallib"
-    INSTALLED=$((INSTALLED + 1))
-done < <(
-    { for c in $CONFIGS; do ls -d .build/*/"$c" .build/"$c" 2>/dev/null; done
-      find .build -type d -name "MacOS" 2>/dev/null; } | sort -u
-)
-
-echo "Installed into $INSTALLED location(s)."
-[ "$INSTALLED" -gt 0 ] || { echo "error: no build directories found — run 'swift build --build-tests' first" >&2; exit 1; }
+    copy_lib "$dir/mlx.metallib"
+    copy_lib "$dir/default.metallib"
+    installed=$((installed + 1))
+done < <(find .build -type d -path '*.xctest/Contents/MacOS' -print)
+[ "$installed" -gt 0 ] || { echo "error: no test build directories found" >&2; exit 1; }
+echo "Installed into $installed location(s)."

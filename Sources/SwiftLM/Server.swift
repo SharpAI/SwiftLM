@@ -4851,18 +4851,20 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
 
     // A channel marker in visible prose is only a control block when
     // its own channel closure appears before another channel opener.
-    func nextClosedChannel(from start: String.Index) -> Range<String.Index>? {
+    func nextClosedChannel(from start: String.Index) -> (open: Range<String.Index>, close: Range<String.Index>)? {
         var cursor = start
-        while let candidate = ThinkingStateTracker.firstRange(
-            in: text, of: ["<|channel>thought\n", "<|channel>thought"],
-            range: cursor..<text.endIndex)
-        {
-            let close = text.range(of: "<channel|>", range: candidate.upperBound..<text.endIndex)
-            let next = text.range(of: "<|channel>thought", range: candidate.upperBound..<text.endIndex)
-            if let close, next.map({ close.lowerBound < $0.lowerBound }) ?? true {
-                return candidate
+        while let base = text.range(of: "<|channel>thought", range: cursor..<text.endIndex) {
+            var end = base.upperBound
+            if end < text.endIndex && text[end] == "\n" {
+                end = text.index(after: end)
             }
-            cursor = candidate.upperBound
+            let next = text.range(of: "<|channel>thought", range: end..<text.endIndex)
+            let limit = next?.lowerBound ?? text.endIndex
+            if let close = text.range(of: "<channel|>", range: end..<limit) {
+                return (base.lowerBound..<end, close)
+            }
+            guard let next else { return nil }
+            cursor = next.lowerBound
         }
         return nil
     }
@@ -4888,8 +4890,9 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
             // Continue only at a channel marker with its own closing delimiter.
             let searchStart = isChannelMarker ? open.lowerBound : open.upperBound
             if let channel = nextClosedChannel(from: searchStart) {
-                content += String(text[position..<channel.lowerBound])
-                position = channel.lowerBound
+                content += String(text[position..<channel.open.lowerBound])
+                reasoning += String(text[channel.open.upperBound..<channel.close.lowerBound])
+                position = channel.close.upperBound
                 continue
             }
             content += String(text[position...])

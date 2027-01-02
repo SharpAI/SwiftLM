@@ -189,6 +189,13 @@ final class ThinkingExtractionTests: XCTestCase {
         XCTAssertEqual(result.1, "See <thinking> and </thinking>.Answer")
     }
 
+    func testLaterChannelUsesItsOwnClosingDelimiter() {
+        let result = extractThinkingBlock(
+            from: "<think>first</think>Visible<|channel>thought\nsecond </think> still private<channel|>Answer")
+        XCTAssertEqual(result.0, "firstsecond </think> still private")
+        XCTAssertEqual(result.1, "VisibleAnswer")
+    }
+
     func testIncompleteChannelExampleAfterLiteralXMLStaysVisible() {
         let result = extractThinkingBlock(
             from: "<think>first</think>See <thinking> and </thinking>.<|channel>thought\nunfinished")

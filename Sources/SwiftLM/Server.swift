@@ -4148,10 +4148,14 @@ struct ThinkingStateTracker {
                 phase = .thinking
                 return ("", "")
             }
+            if completedBlock && !buffer.allSatisfy({ $0.isWhitespace }) {
+                answerStarted = true
+            }
             return ("", buffer)
         case .thinking:
             if Self.closeTags.contains(buffer) {
                 phase = .responding
+                completedBlock = true
                 return ("", "")
             }
             return (buffer, "")

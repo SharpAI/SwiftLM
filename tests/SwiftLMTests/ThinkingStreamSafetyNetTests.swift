@@ -222,6 +222,18 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(prose.content, "the next thought\ncontinues")
     }
 
+    func testFlushAtToolBoundaryPreservesVisibleAnswerState() {
+        var tracker = ThinkingStateTracker()
+        let first = tracker.process("<think>plan</think>answer <")
+        XCTAssertEqual(first.reasoning, "plan")
+        let flushed = tracker.flush()
+        XCTAssertEqual(first.content + flushed.content, "answer <")
+        let next = tracker.process("<think>example</think>")
+        let tail = tracker.flush()
+        XCTAssertEqual(next.reasoning + tail.reasoning, "")
+        XCTAssertEqual(next.content + tail.content, "<think>example</think>")
+    }
+
     /// Exercise the real SSE handler at every split, including a natural EOF
     /// without an info event, against the non-streaming extraction contract.
     func testThinkingParityForRepeatedOpenersAndMultipleBlocks() async throws {

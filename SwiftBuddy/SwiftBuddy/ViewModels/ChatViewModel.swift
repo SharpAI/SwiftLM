@@ -368,7 +368,10 @@ final class ChatViewModel: ObservableObject {
         mutating func finish(response: String) {
             // An unfinished JSON payload in the response stays opaque. Inside
             // thinking, replay it so a real closing thought tag can be recognized.
-            if toolText != nil, tracker.phase == .thinking {
+            var replayStart: String.Index?
+            if let toolText, tracker.phase == .thinking {
+                let raw = toolText + pending
+                replayStart = response.range(of: raw, options: [.backwards, .anchored, .literal])?.lowerBound
                 let tail = pending
                 pending = ""
                 replayTool(tail)
@@ -379,21 +382,38 @@ final class ChatViewModel: ObservableObject {
             // Find the opener that actually entered the current block. Repeated
             // mentions inside that block do not start new blocks.
             guard tracker.phase == .thinking, tracker.activeOpener == "<think>" else { return }
+            // The unfinished tool suffix was replayed as ordinary thinking text.
+            // Keep that interpretation in both scans, without changing complete
+            // tool frames earlier in the response.
+            func appendForScan(_ range: Range<String.Index>, to display: inout ThinkingDisplay) {
+                guard let replayStart, range.upperBound > replayStart else {
+                    display.append(String(response[range]))
+                    return
+                }
+                if range.lowerBound <= replayStart {
+                    display.append(String(response[range.lowerBound..<replayStart]))
+                    display.drainPending()
+                    display.consumeText(String(response[replayStart..<range.upperBound]))
+                } else {
+                    display.consumeText(String(response[range]))
+                }
+            }
+
             var scan = ThinkingDisplay(startsInThinking: startsInThinking)
             var cursor = response.startIndex
             var candidate: String.Index?
             while let open = response.range(of: "<think>", range: cursor..<response.endIndex) {
-                scan.append(String(response[cursor..<open.lowerBound]))
+                appendForScan(cursor..<open.lowerBound, to: &scan)
                 scan.drainPending()
                 if scan.tracker.phase == .responding, scan.toolText == nil {
                     candidate = open.lowerBound
                 }
-                scan.append(String(response[open]))
+                appendForScan(open, to: &scan)
                 cursor = open.upperBound
             }
             guard let candidate else { return }
             var prefix = ThinkingDisplay(startsInThinking: startsInThinking)
-            prefix.append(String(response[..<candidate]))
+            appendForScan(response.startIndex..<candidate, to: &prefix)
             prefix.drainPending()
             guard prefix.tracker.phase == .responding, prefix.toolText == nil,
                   !prefix.visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }

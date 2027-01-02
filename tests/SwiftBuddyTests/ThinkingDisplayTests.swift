@@ -131,6 +131,14 @@ final class ThinkingDisplayTests: XCTestCase {
         XCTAssertEqual(message?.thinkingContent, "firstunfinished")
     }
 
+    func testLiteralThinkAfterReplayedUnfinishedTool() async {
+        let message = await runChat([
+            #"<think>plan <tool_call>{"unfinished":x</think>Answer <think> literally."#
+        ])
+        XCTAssertEqual(message?.content, "Answer <think> literally.")
+        XCTAssertEqual(message?.thinkingContent, #"plan <tool_call>{"unfinished":x"#)
+    }
+
     private func waitUntil(_ condition: @MainActor () -> Bool) async {
         for _ in 0..<200 {
             if condition() { return }

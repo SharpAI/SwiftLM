@@ -57,10 +57,11 @@ extension ChatMessage {
         case .user: return .user(content)
         case .tool: return .tool(content, id: toolCallID, name: name)
         case .assistant:
-            let calls = toolCalls?.map { call -> ToolCall in
+            // Qualified: SwiftBuddy's app module declares its own `ToolCall`, which would shadow MLXLMCommon's.
+            let calls = toolCalls?.map { call -> MLXLMCommon.ToolCall in
                 let data = Data(call.function.arguments.utf8)
                 let args = (try? JSONDecoder().decode([String: JSONValue].self, from: data)) ?? [:]
-                return ToolCall(function: .init(name: call.function.name, arguments: args), id: call.id)
+                return MLXLMCommon.ToolCall(function: .init(name: call.function.name, arguments: args), id: call.id)
             }
             return .assistant(content, toolCalls: calls)
         }

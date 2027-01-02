@@ -182,6 +182,42 @@ final class ThinkingExtractionTests: XCTestCase {
         return (message["reasoning_content"] as? String, message["content"] as? String)
     }
 
+    func testLiteralXMLExampleDoesNotHideLaterChannelBlock() {
+        let result = extractThinkingBlock(
+            from: "<think>first</think>See <thinking> and </thinking>.<|channel>thought\nsecond<channel|>Answer")
+        XCTAssertEqual(result.0, "firstsecond")
+        XCTAssertEqual(result.1, "See <thinking> and </thinking>.Answer")
+    }
+
+    func testManyConsecutiveThinkingBlocks() {
+        let text = String(repeating: "<think>x</think>", count: 128) + "answer"
+        let result = extractThinkingBlock(from: text)
+        XCTAssertEqual(result.0, String(repeating: "x", count: 128))
+        XCTAssertEqual(result.1, "answer")
+    }
+
+    func testLaterChannelUsesItsOwnClosingDelimiter() {
+        let result = extractThinkingBlock(
+            from: "<think>first</think>Visible<|channel>thought\nsecond </think> still private<channel|>Answer")
+        XCTAssertEqual(result.0, "firstsecond </think> still private")
+        XCTAssertEqual(result.1, "VisibleAnswer")
+    }
+
+    func testIncompleteChannelExampleAfterLiteralXMLStaysVisible() {
+        let result = extractThinkingBlock(
+            from: "<think>first</think>See <thinking> and </thinking>.<|channel>thought\nunfinished")
+        XCTAssertEqual(result.0, "first")
+        XCTAssertEqual(result.1, "See <thinking> and </thinking>.<|channel>thought\nunfinished")
+    }
+
+    func testHandleChatNonStreamingCollectsMultipleThinkingBlocks() async throws {
+        let result = try await nonStreamingMessage(
+            for: "<think>first</think><thinking>second</thinking>AB",
+            thinkingPreOpened: true)
+        XCTAssertEqual(result.reasoning, "firstsecond")
+        XCTAssertEqual(result.content, "AB")
+    }
+
     func testHandleChatNonStreamingReturnsExpectedReasoningAndContent() async throws {
         let selfOpened = try await nonStreamingMessage(
             for: "<think>step 1</think>\nSee <thinking> and </thinking>.",

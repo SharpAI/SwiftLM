@@ -3973,6 +3973,18 @@ struct ThinkingStateTracker {
     /// over the `<think>` prefix when both could match.
     static let openTags = ["<thinking>", "<think>", "<|channel>thought\n", "<|channel>thought"]
     static let closeTags = ["</thinking>", "</think>", "<channel|>"]
+    // Non-streaming scans use a single alternation per boundary, avoiding
+    // a full suffix scan for each spelling when a response has many blocks.
+    static let openPattern = try! Regex(#"<thinking>|<think>|<\|channel>thought\n|<\|channel>thought"#)
+    static let closePattern = try! Regex(#"</thinking>|</think>|<channel\|>"#)
+
+    static func nonStreamingOpen(in text: Substring) -> Range<String.Index>? {
+        text.firstMatch(of: openPattern)?.range
+    }
+
+    static func nonStreamingClose(in text: Substring) -> Range<String.Index>? {
+        text.firstMatch(of: closePattern)?.range
+    }
 
     /// - Parameter startInThinking: true when the chat template already emitted an
     ///   unclosed opening tag at the end of the prompt, so the model's first token
@@ -4018,6 +4030,28 @@ struct ThinkingStateTracker {
     mutating func process(_ text: String) -> (reasoning: String, content: String) {
         buffer += text
 
+        // A template can already have opened the block while the model repeats
+        // its opener. Consume it only at the start of the generated text. Wait
+        // for split or ambiguous markers before treating them as reasoning.
+        if atStart && phase == .thinking && !buffer.isEmpty {
+            if Self.openTags.contains(where: { $0.hasPrefix(buffer) })
+                && !Self.openTags.contains(buffer)
+            {
+                return ("", "")
+            }
+            if let range = Self.firstRange(in: buffer, of: Self.openTags),
+               range.lowerBound == buffer.startIndex
+            {
+                if range.upperBound == buffer.endIndex,
+                   Self.isProperPrefixOfTag(buffer[range], in: Self.openTags)
+                {
+                    return ("", "")
+                }
+                buffer.removeSubrange(range)
+                atStart = false
+            }
+        }
+
         // Gemma can emit a bare thought marker. Unlike openTags it only
         // counts at the very start, even if it spans several chunks.
         if atStart && !buffer.isEmpty {
@@ -4038,7 +4072,6 @@ struct ThinkingStateTracker {
             case .responding:
                 let startRange = Self.firstRange(in: buffer, of: Self.openTags)
                 if let range = startRange {
-                    // Flush text before the tag as response content
                     content += String(buffer[buffer.startIndex..<range.lowerBound])
                     // If the matched tag reaches the buffer boundary and is a proper prefix
                     // of a longer tag (e.g. `<|channel>thought` before `\n` on Gemma 4),
@@ -4095,6 +4128,10 @@ struct ThinkingStateTracker {
     mutating func flush() -> (reasoning: String, content: String) {
         defer { buffer = "" }
         guard !buffer.isEmpty else { return ("", "") }
+        if atStart && phase == .thinking && Self.openTags.contains(buffer) {
+            atStart = false
+            return ("", "")
+        }
         atStart = false  // A tool call can flush a partial "thought" prefix before more text arrives.
         switch phase {
         case .responding:
@@ -4808,47 +4845,86 @@ func handleChatNonStreaming(
 ///   at the end of the prompt, so `text` starts *inside* the block with no opening tag
 ///   of its own (issue #108). Everything up to the first closing tag is reasoning.
 func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (String?, String) {
-    // Prefix-only Gemma-style `thought\n` sits at `startIndex`, so when anchored it
-    // always precedes any `<...>` tag that might appear later in the reply.
-    let startTag = text.range(of: ThinkingStateTracker.thoughtPrefix, options: .anchored)
-        ?? ThinkingStateTracker.firstRange(in: text, of: ThinkingStateTracker.openTags)
+    // An implicit opening belongs to the first block only. If the model
+    // repeats the opener at offset zero, consume it as an explicit opening.
+    let firstOpen = text.range(of: ThinkingStateTracker.thoughtPrefix, options: .anchored)
+        ?? ThinkingStateTracker.nonStreamingOpen(in: text[...])
+    var position = text.startIndex
+    var reasoning = ""
+    var content = ""
 
-    // Template pre-opened the block. Only a tag at the very start means the model
-    // re-emitted its own opening tag; a tag further in is the model *talking about* one
-    // from inside its reasoning, and deferring to the tag path there silently discarded
-    // everything before it. This matches the streaming tracker, which stays in the
-    // thinking phase until a closing tag.
-    if alreadyOpen, startTag.map({ $0.lowerBound != text.startIndex }) ?? true {
-        guard let endRange = ThinkingStateTracker.firstRange(
-            in: text, of: ThinkingStateTracker.closeTags)
-        else {
-            // Still thinking when generation stopped — no response content yet.
+    if alreadyOpen, firstOpen.map({ $0.lowerBound != text.startIndex }) ?? true {
+        guard let close = ThinkingStateTracker.nonStreamingClose(in: text[...]) else {
             return (text.isEmpty ? nil : text, "")
         }
-        let thinking = String(text[text.startIndex..<endRange.lowerBound])
-        let remaining = String(text[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (thinking.isEmpty ? nil : thinking, remaining)
+        reasoning += String(text[..<close.lowerBound])
+        position = close.upperBound
     }
 
-    guard let startRange = startTag else {
-        return (nil, text)
+    // A channel marker in visible prose is only a control block when
+    // its own channel closure appears before another channel opener.
+    func nextClosedChannel(from start: String.Index) -> (open: Range<String.Index>, close: Range<String.Index>)? {
+        var cursor = start
+        while let base = text.range(of: "<|channel>thought", range: cursor..<text.endIndex) {
+            var end = base.upperBound
+            if end < text.endIndex && text[end] == "\n" {
+                end = text.index(after: end)
+            }
+            let next = text.range(of: "<|channel>thought", range: end..<text.endIndex)
+            let limit = next?.lowerBound ?? text.endIndex
+            if let close = text.range(of: "<channel|>", range: end..<limit) {
+                return (base.lowerBound..<end, close)
+            }
+            guard let next else { return nil }
+            cursor = next.lowerBound
+        }
+        return nil
     }
 
-    let leading = text[text.startIndex..<startRange.lowerBound]
-    guard let endRange = ThinkingStateTracker.firstRange(
-        in: text,
-        of: ThinkingStateTracker.closeTags,
-        range: startRange.upperBound..<text.endIndex)
-    else {
-        // Unclosed thinking block (still thinking when stopped)
-        let thinking = String(text[startRange.upperBound...])
-        let remaining = String(leading).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (thinking.isEmpty ? nil : thinking, remaining)
+    var hasExtracted = alreadyOpen && position != text.startIndex
+    while position < text.endIndex {
+        let open: Range<String.Index>?
+        if position == text.startIndex {
+            open = firstOpen
+        } else {
+            open = ThinkingStateTracker.nonStreamingOpen(in: text[position...])
+        }
+        guard let open else {
+            content += String(text[position...])
+            break
+        }
+        // XML-like tags in visible prose may be examples. The Gemma
+        // channel opener is an explicit protocol marker, even after prose.
+        let isChannelMarker = text[open].hasPrefix("<|channel>thought")
+        if hasExtracted && !text[position..<open.lowerBound].allSatisfy({ $0.isWhitespace }) {
+            // Preserve literal XML or incomplete channel examples in prose.
+            // Continue only at a channel marker with its own closing delimiter.
+            let searchStart = isChannelMarker ? open.lowerBound : open.upperBound
+            if let channel = nextClosedChannel(from: searchStart) {
+                content += String(text[position..<channel.open.lowerBound])
+                reasoning += String(text[channel.open.upperBound..<channel.close.lowerBound])
+                position = channel.close.upperBound
+                continue
+            }
+            content += String(text[position...])
+            break
+        }
+        if let close = ThinkingStateTracker.nonStreamingClose(in: text[open.upperBound...]) {
+            content += String(text[position..<open.lowerBound])
+            reasoning += String(text[open.upperBound..<close.lowerBound])
+            position = close.upperBound
+            hasExtracted = true
+        } else {
+            // An opener before visible answer prose starts an unfinished
+            // thinking block, including when generation ends immediately.
+            content += String(text[position..<open.lowerBound])
+            reasoning += String(text[open.upperBound...])
+            hasExtracted = true
+            break
+        }
     }
-    let thinking = String(text[startRange.upperBound..<endRange.lowerBound])
-    let trailing = text[endRange.upperBound...]
-    let remaining = (String(leading) + String(trailing)).trimmingCharacters(in: .whitespacesAndNewlines)
-    return (thinking.isEmpty ? nil : thinking, remaining)
+    guard hasExtracted else { return (nil, text) }
+    return (reasoning.isEmpty ? nil : reasoning, content.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
 // ── Text Completions Handler ─────────────────────────────────────────────────

@@ -22,6 +22,8 @@ extension ModelContext {
 public struct ThinkingStateTracker {
     public enum Phase { case thinking, responding }
     public private(set) var phase: Phase = .responding
+    /// The explicit opener for the current block, or nil for a pre-opened block.
+    public private(set) var activeOpener: String?
     private var buffer = ""  // accumulates chars looking for tag boundaries
     private var atStart = true
     public static let thoughtPrefix = "thought\n"
@@ -102,6 +104,7 @@ public struct ThinkingStateTracker {
             if buffer.hasPrefix(Self.thoughtPrefix) {
                 buffer.removeFirst(Self.thoughtPrefix.count)
                 phase = .thinking
+                activeOpener = Self.thoughtPrefix
             } else if Self.thoughtPrefix.hasPrefix(buffer) {
                 return ("", "")
             }
@@ -127,6 +130,7 @@ public struct ThinkingStateTracker {
                         buffer.removeSubrange(buffer.startIndex..<range.lowerBound)
                         return (reasoning, content)
                     }
+                    activeOpener = String(buffer[range])
                     buffer.removeSubrange(buffer.startIndex..<range.upperBound)
                     phase = .thinking
                 } else if isSuffixOfTag(buffer, tags: Self.openTags) {
@@ -149,6 +153,7 @@ public struct ThinkingStateTracker {
                     }
                     buffer.removeSubrange(buffer.startIndex..<range.upperBound)
                     phase = .responding
+                    activeOpener = nil
                 } else if isSuffixOfTag(buffer, tags: Self.closeTags) {
                     // Partial closing tag — hold in buffer
                     return (reasoning, content)
@@ -181,12 +186,14 @@ public struct ThinkingStateTracker {
         case .responding:
             if Self.openTags.contains(buffer) {
                 phase = .thinking
+                activeOpener = buffer
                 return ("", "")
             }
             return ("", buffer)
         case .thinking:
             if Self.closeTags.contains(buffer) {
                 phase = .responding
+                activeOpener = nil
                 return ("", "")
             }
             return (buffer, "")

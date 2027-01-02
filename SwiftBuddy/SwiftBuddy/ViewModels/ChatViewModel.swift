@@ -366,7 +366,9 @@ final class ChatViewModel: ObservableObject {
         }
 
         mutating func finish(response: String) {
-            if toolText != nil {
+            // An unfinished JSON payload in the response stays opaque. Inside
+            // thinking, replay it so a real closing thought tag can be recognized.
+            if toolText != nil, tracker.phase == .thinking {
                 let tail = pending
                 pending = ""
                 replayTool(tail)
@@ -374,15 +376,28 @@ final class ChatViewModel: ObservableObject {
             drainPending()
 
             // An unclosed XML tag in ordinary prose can be a literal example.
-            // Replay only the prefix so earlier thinking stays separated.
-            guard tracker.phase == .thinking,
-                  let open = response.range(of: "<think>", options: .backwards) else { return }
+            // Find the opener that actually entered the current block. Repeated
+            // mentions inside that block do not start new blocks.
+            guard tracker.phase == .thinking, tracker.activeOpener == "<think>" else { return }
+            var scan = ThinkingDisplay(startsInThinking: startsInThinking)
+            var cursor = response.startIndex
+            var candidate: String.Index?
+            while let open = response.range(of: "<think>", range: cursor..<response.endIndex) {
+                scan.append(String(response[cursor..<open.lowerBound]))
+                scan.drainPending()
+                if scan.tracker.phase == .responding, scan.toolText == nil,
+                   !scan.visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    candidate = open.lowerBound
+                }
+                scan.append(String(response[open]))
+                cursor = open.upperBound
+            }
+            guard let candidate else { return }
             var prefix = ThinkingDisplay(startsInThinking: startsInThinking)
-            prefix.append(String(response[..<open.lowerBound]))
+            prefix.append(String(response[..<candidate]))
             prefix.drainPending()
-            guard prefix.tracker.phase == .responding, prefix.toolText == nil,
-                  !prefix.visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            visible = prefix.visible + String(response[open.lowerBound...])
+            guard prefix.tracker.phase == .responding, prefix.toolText == nil else { return }
+            visible = prefix.visible + String(response[candidate...])
             reasoning = prefix.reasoning
         }
     }

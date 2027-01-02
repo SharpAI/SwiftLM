@@ -1110,6 +1110,7 @@ extension InferenceEngine {
                         let tailTokens = tokens.size > 0 ? tokens[max(0, tokens.size - 32)...].asArray(Int.self) : []
                         let tail = await container.tokenizer.decode(tokenIds: tailTokens, skipSpecialTokens: false)
                         displayStartsInThinking = ThinkingStateTracker.opensUnclosedThinkingBlock(tail)
+                        guard !Task.isCancelled, self.generationQueue.isValid(runID) else { return }
                     }
                     self.activeContextTokens = baseTokens
                     

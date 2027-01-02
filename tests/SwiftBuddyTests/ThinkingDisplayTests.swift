@@ -106,6 +106,31 @@ final class ThinkingDisplayTests: XCTestCase {
         XCTAssertEqual(json?.thinkingContent, "plan <tool_call>{\"unfinished\":x")
     }
 
+    func testRepeatedLiteralOpenersAndUnfinishedToolPayload() async {
+        let literal = await runChat(["Explain <think> and ", "<think> tags."])
+        XCTAssertEqual(literal?.content, "Explain <think> and <think> tags.")
+        XCTAssertNil(literal?.thinkingContent)
+
+        let mixed = await runChat([
+            "<|channel>thought\nplan<channel|>Answer <think> and <think> tags."
+        ])
+        XCTAssertEqual(mixed?.content, "Answer <think> and <think> tags.")
+        XCTAssertEqual(mixed?.thinkingContent, "plan")
+
+        let payload = #"<tool_call>{"name":"example","argument":"<think>literal</think>""#
+        let incomplete = await runChat(["Visible ", payload])
+        XCTAssertEqual(incomplete?.content, "Visible " + payload)
+        XCTAssertNil(incomplete?.thinkingContent)
+    }
+
+    func testOtherUnfinishedBlockDoesNotRestoreEarlierThink() async {
+        let message = await runChat([
+            "Answer <think>first</think> then <thinking>unfinished"
+        ])
+        XCTAssertEqual(message?.content, "Answer  then")
+        XCTAssertEqual(message?.thinkingContent, "firstunfinished")
+    }
+
     private func waitUntil(_ condition: @MainActor () -> Bool) async {
         for _ in 0..<200 {
             if condition() { return }

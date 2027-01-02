@@ -222,6 +222,29 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
         XCTAssertEqual(prose.content, "the next thought\ncontinues")
     }
 
+    func testExplicitChannelBlocksAfterVisibleProse() async throws {
+        let text = "<|channel>thought\nfirst<channel|>Visible<|channel>thought\nsecond<channel|>Answer"
+        let extracted = extractThinkingBlock(from: text)
+        XCTAssertEqual(extracted.0, "firstsecond")
+        XCTAssertEqual(extracted.1, "VisibleAnswer")
+        let result = try await streamDeltas(for: [
+            .chunk("<|channel>thought\nfirst<channel|>Visible<|chan", tokenId: 1),
+            .chunk("nel>thought\nsecond<channel|>Answer", tokenId: 2),
+        ])
+        XCTAssertEqual(result.reasoning, "firstsecond")
+        XCTAssertEqual(result.content, "VisibleAnswer")
+    }
+
+    func testWhitespaceBetweenThinkingBlocksPreservesStreamWhitespace() async throws {
+        let text = "<think>a</think>\n<think>b</think>answer"
+        let extracted = extractThinkingBlock(from: text)
+        XCTAssertEqual(extracted.0, "ab")
+        XCTAssertEqual(extracted.1, "answer")
+        let result = try await streamDeltas(for: [.chunk(text, tokenId: 1)])
+        XCTAssertEqual(result.reasoning, "ab")
+        XCTAssertEqual(result.content, "\nanswer")
+    }
+
     func testStreamingContinuesToRouteInterleavedThinking() async throws {
         let result = try await streamDeltas(for: [
             .chunk("<think>draft</think>Checking…", tokenId: 1),

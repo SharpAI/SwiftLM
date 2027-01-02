@@ -4862,7 +4862,12 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
             content += String(text[position...])
             break
         }
-        if hasExtracted && !text[position..<open.lowerBound].allSatisfy({ $0.isWhitespace }) {
+        // XML-like tags in visible prose may be examples. The Gemma
+        // channel opener is an explicit protocol marker, even after prose.
+        let isChannelMarker = text[open].hasPrefix("<|channel>thought")
+        if hasExtracted && !isChannelMarker
+            && !text[position..<open.lowerBound].allSatisfy({ $0.isWhitespace })
+        {
             content += String(text[position...])
             break
         }

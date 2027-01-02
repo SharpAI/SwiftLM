@@ -82,6 +82,30 @@ final class ThinkingDisplayTests: XCTestCase {
         XCTAssertEqual(message?.thinkingContent, "private")
     }
 
+    func testLiteralThinkAfterOtherCompletedReasoning() async {
+        let fixtures = [
+            "<|channel>thought\nplan<channel|>Answer mentions <think> literally.",
+            "<thinking>plan</thinking>Answer mentions <think> literally.",
+            "thought\nplan</think>Answer mentions <think> literally."
+        ]
+        for fixture in fixtures {
+            let message = await runChat(Array(fixture).map(String.init))
+            XCTAssertEqual(message?.content, "Answer mentions <think> literally.")
+            XCTAssertEqual(message?.thinkingContent, "plan")
+        }
+        let unfinished = await runChat(["<think>plan <think>still reasoning"])
+        XCTAssertNil(unfinished)
+    }
+
+    func testUnclosedToolLabelDoesNotSwallowThinkingClose() async {
+        let message = await runChat(["<think>I cite <tool_", "call> as a label.</think>Answer"])
+        XCTAssertEqual(message?.content, "Answer")
+        XCTAssertEqual(message?.thinkingContent, "I cite <tool_call> as a label.")
+        let json = await runChat(["<think>plan <tool_call>{\"unfinished\":", "x</think>Answer"])
+        XCTAssertEqual(json?.content, "Answer")
+        XCTAssertEqual(json?.thinkingContent, "plan <tool_call>{\"unfinished\":x")
+    }
+
     private func waitUntil(_ condition: @MainActor () -> Bool) async {
         for _ in 0..<200 {
             if condition() { return }

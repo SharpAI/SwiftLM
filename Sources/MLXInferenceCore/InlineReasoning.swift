@@ -1,3 +1,4 @@
+import Foundation
 import MLXLMCommon
 
 extension ModelContext {
@@ -14,8 +15,6 @@ extension ModelContext {
     }
 }
 
-import Foundation
-
 /// Parses the raw token stream from a thinking-capable model and separates
 /// <think>…</think> content from the final response content.
 /// Matches llama-server's behaviour: thinking tokens → delta.reasoning_content,
@@ -31,19 +30,6 @@ public struct ThinkingStateTracker {
     /// over the `<think>` prefix when both could match.
     public static let openTags = ["<thinking>", "<think>", "<|channel>thought\n", "<|channel>thought"]
     public static let closeTags = ["</thinking>", "</think>", "<channel|>"]
-    // Non-streaming scans use a single alternation per boundary, avoiding
-    // a full suffix scan for each spelling when a response has many blocks.
-    static let openPattern = try! Regex(#"<thinking>|<think>|<\|channel>thought\n|<\|channel>thought"#)
-    static let closePattern = try! Regex(#"</thinking>|</think>|<channel\|>"#)
-
-    public static func nonStreamingOpen(in text: Substring) -> Range<String.Index>? {
-        text.firstMatch(of: openPattern)?.range
-    }
-
-    public static func nonStreamingClose(in text: Substring) -> Range<String.Index>? {
-        text.firstMatch(of: closePattern)?.range
-    }
-
     /// - Parameter startInThinking: true when the chat template already emitted an
     ///   unclosed opening tag at the end of the prompt, so the model's first token
     ///   is reasoning rather than response text (issue #108).

@@ -260,6 +260,9 @@ final class ChatViewModel: ObservableObject {
         private var tracker: ThinkingStateTracker
         private var pending = ""
         private var toolText: String?
+        private var toolBodyIsJSON: Bool?
+        private var toolOriginalVisible = ""
+        private var toolOriginalReasoning = ""
         private var toolPrefixReasoning: String?
         private var toolPrefixVisible: String?
         private(set) var toolCall: ToolCall?
@@ -284,9 +287,35 @@ final class ChatViewModel: ObservableObject {
             if tracker.phase == .thinking { reasoning += text } else { visible += text }
         }
 
+        // An unfinished or plainly non-JSON tool opener is ordinary text.
+        // Replay it through the thinking tracker so a closing thought tag
+        // inside the provisional text can still change channels.
+        private mutating func replayTool(_ tail: String) {
+            let raw = (toolText ?? "") + tail
+            visible = toolOriginalVisible
+            reasoning = toolOriginalReasoning
+            toolText = nil
+            toolBodyIsJSON = nil
+            toolPrefixVisible = nil
+            toolPrefixReasoning = nil
+            consumeText(raw)
+        }
+
         mutating func append(_ text: String) {
             pending += text
             while !pending.isEmpty {
+                if toolText != nil, toolBodyIsJSON == nil,
+                   let first = pending.firstIndex(where: { !$0.isWhitespace }) {
+                    if pending[first] == "{" {
+                        toolBodyIsJSON = true
+                    } else {
+                        let end = pending.index(after: first)
+                        let literal = String(pending[..<end])
+                        pending = String(pending[end...])
+                        replayTool(literal)
+                        continue
+                    }
+                }
                 let marker = toolText == nil ? "<tool_call>" : "</tool_call>"
                 if let range = pending.range(of: marker) {
                     let before = String(pending[..<range.lowerBound])
@@ -296,6 +325,9 @@ final class ChatViewModel: ObservableObject {
                         let tail = tracker.flush()
                         reasoning += tail.reasoning
                         visible += tail.content
+                        toolOriginalVisible = visible
+                        toolOriginalReasoning = reasoning
+                        toolBodyIsJSON = nil
                         toolPrefixReasoning = tracker.phase == .responding ? reasoning : nil
                         toolPrefixVisible = tracker.phase == .responding ? visible : nil
                         toolText = ""
@@ -309,6 +341,7 @@ final class ChatViewModel: ObservableObject {
                             visibleBeforeTool = toolPrefixVisible
                         }
                         toolText = nil
+                        toolBodyIsJSON = nil
                         toolPrefixReasoning = nil
                         toolPrefixVisible = nil
                     }
@@ -324,22 +357,33 @@ final class ChatViewModel: ObservableObject {
             }
         }
 
-        mutating func finish(response: String) {
+        private mutating func drainPending() {
             if toolText == nil { consumeText(pending) } else { consumeTool(pending) }
             pending = ""
             let tail = tracker.flush()
             reasoning += tail.reasoning
             visible += tail.content
-            // An unclosed XML tag in ordinary prose can be a literal example.
-            // Preserve the existing desktop behavior for that ambiguous EOF.
-            if tracker.phase == .thinking, !startsInThinking,
-               !visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let legacy = ChatViewModel.parseResponse(response)
-                if legacy.visible.contains("<think>") {
-                    visible = legacy.visible
-                    reasoning = legacy.thinking ?? ""
-                }
+        }
+
+        mutating func finish(response: String) {
+            if toolText != nil {
+                let tail = pending
+                pending = ""
+                replayTool(tail)
             }
+            drainPending()
+
+            // An unclosed XML tag in ordinary prose can be a literal example.
+            // Replay only the prefix so earlier thinking stays separated.
+            guard tracker.phase == .thinking,
+                  let open = response.range(of: "<think>", options: .backwards) else { return }
+            var prefix = ThinkingDisplay(startsInThinking: startsInThinking)
+            prefix.append(String(response[..<open.lowerBound]))
+            prefix.drainPending()
+            guard prefix.tracker.phase == .responding, prefix.toolText == nil,
+                  !prefix.visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            visible = prefix.visible + String(response[open.lowerBound...])
+            reasoning = prefix.reasoning
         }
     }
 

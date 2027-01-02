@@ -4618,6 +4618,20 @@ func handleChatNonStreaming(
     )
 }
 
+private enum ThinkingBlockPatterns {
+    // Non-streaming scans use one alternation per boundary.
+    static let openPattern = try! Regex(#"<thinking>|<think>|<\|channel>thought\n|<\|channel>thought"#)
+    static let closePattern = try! Regex(#"</thinking>|</think>|<channel\|>"#)
+
+    static func open(in text: Substring) -> Range<String.Index>? {
+        text.firstMatch(of: openPattern)?.range
+    }
+
+    static func close(in text: Substring) -> Range<String.Index>? {
+        text.firstMatch(of: closePattern)?.range
+    }
+}
+
 /// Returns (thinkingContent, remainingContent) or (nil, original) if no block found.
 ///
 /// - Parameter alreadyOpen: true when the chat template pre-opened the thinking block
@@ -4627,13 +4641,13 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
     // An implicit opening belongs to the first block only. If the model
     // repeats the opener at offset zero, consume it as an explicit opening.
     let firstOpen = text.range(of: ThinkingStateTracker.thoughtPrefix, options: .anchored)
-        ?? ThinkingStateTracker.nonStreamingOpen(in: text[...])
+        ?? ThinkingBlockPatterns.open(in: text[...])
     var position = text.startIndex
     var reasoning = ""
     var content = ""
 
     if alreadyOpen, firstOpen.map({ $0.lowerBound != text.startIndex }) ?? true {
-        guard let close = ThinkingStateTracker.nonStreamingClose(in: text[...]) else {
+        guard let close = ThinkingBlockPatterns.close(in: text[...]) else {
             return (text.isEmpty ? nil : text, "")
         }
         reasoning += String(text[..<close.lowerBound])
@@ -4666,7 +4680,7 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
         if position == text.startIndex {
             open = firstOpen
         } else {
-            open = ThinkingStateTracker.nonStreamingOpen(in: text[position...])
+            open = ThinkingBlockPatterns.open(in: text[position...])
         }
         guard let open else {
             content += String(text[position...])
@@ -4688,7 +4702,7 @@ func extractThinkingBlock(from text: String, alreadyOpen: Bool = false) -> (Stri
             content += String(text[position...])
             break
         }
-        if let close = ThinkingStateTracker.nonStreamingClose(in: text[open.upperBound...]) {
+        if let close = ThinkingBlockPatterns.close(in: text[open.upperBound...]) {
             content += String(text[position..<open.lowerBound])
             reasoning += String(text[open.upperBound..<close.lowerBound])
             position = close.upperBound

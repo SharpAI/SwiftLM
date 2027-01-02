@@ -79,7 +79,7 @@ final class ChatViewModel: ObservableObject {
             streamFactory = customFactory
         } else if let engine {
             streamFactory = { messages, config in
-                engine.generate(messages: messages, config: config)
+                engine.generate(messages: messages, config: config, inlineThinkingForDisplay: true)
             }
         } else {
             return
@@ -160,36 +160,48 @@ final class ChatViewModel: ObservableObject {
                 
                 var response = ""
                 var thinking = ""
+                var display = ThinkingDisplay()
+                var receivedInlineChunk = false
 
                 for await token in streamFactory(latestMessages, self.config) {
                     guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
 
                     if token.isThinking {
                         thinking += token.text
-                        self.thinkingText = Self.combineThinking(carriedThinking, thinking)
                     } else {
+                        if !receivedInlineChunk {
+                            display = ThinkingDisplay(startsInThinking: token.startsInThinking)
+                            receivedInlineChunk = true
+                        }
                         response += token.text
-                        
-                        // Fallback cleanup if the model outputs literal <think>...</think> tags
-                        // and the tokenizer isn't setting the isThinking flag correctly.
-                        let split = Self.splitRawThinking(from: response)
-                        self.thinkingText = Self.combineThinking(carriedThinking, thinking, split.thinking)
-                        self.streamingText = split.visible
+                        display.append(token.text)
                     }
+                    self.thinkingText = Self.combineThinking(carriedThinking, thinking, display.reasoning)
+                    self.streamingText = display.visible
                 }
 
                 guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
 
-                let parsed = Self.parseResponse(response)
-                let effectiveThinking = Self.combineThinking(carriedThinking, thinking, parsed.thinking)
+                display.finish(response: response)
+                // Recover only the legacy leading, unclosed <think> case.
+                // A tool opener must otherwise have appeared in the raw stream
+                // while the tracker was responding.
+                var recovered: ParsedResponse?
+                if !display.startsInThinking,
+                   response.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<think>"),
+                   !response.contains("</think>") {
+                    recovered = Self.parseResponse(response)
+                }
+                let effectiveThinking = Self.combineThinking(carriedThinking, thinking, display.reasoning)
                 self.thinkingText = effectiveThinking
 
                 // First, check if there's a tool call outside closed <think> blocks
-                if let toolCall = parsed.toolCall {
+                if let toolCall = display.toolCall ?? recovered?.toolCall {
                     // Extract visible text BEFORE the tool call to save as assistant message
-                    let textBeforeTool = (parsed.visibleBeforeTool ?? "")
+                    let textBeforeTool = (display.visibleBeforeTool ?? recovered?.visibleBeforeTool ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let toolThinking = Self.combineThinking(carriedThinking, thinking, parsed.thinkingBeforeTool)
+                    let toolThinking = Self.combineThinking(carriedThinking, thinking,
+                        display.toolCall != nil ? display.thinkingBeforeTool : recovered?.thinkingBeforeTool)
                     if !textBeforeTool.isEmpty {
                         let msg = self.commitAssistantMessage(textBeforeTool, thinkingContent: toolThinking)
                         latestMessages.append(msg)
@@ -224,7 +236,7 @@ final class ChatViewModel: ObservableObject {
                 }
 
                 // If no tool call, commit the standard completed message
-                let finalVisible = parsed.visible.trimmingCharacters(in: .whitespacesAndNewlines)
+                let finalVisible = display.visible.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !finalVisible.isEmpty {
                     self.commitAssistantMessage(finalVisible, thinkingContent: effectiveThinking)
                     carriedThinking = nil
@@ -238,6 +250,185 @@ final class ChatViewModel: ObservableObject {
         } onCancel: {
             task.cancel()
         }
+    }
+
+    /// Incremental CLI framing with opaque tool arguments. Only possible tool
+    /// delimiters and partial thinking tags are held between chunks.
+    @MainActor
+    struct ThinkingDisplay {
+        let startsInThinking: Bool
+        private var tracker: ThinkingStateTracker
+        private var pending = ""
+        private var toolText: String?
+        private var toolBodyIsJSON: Bool?
+        private var toolOriginalVisible = ""
+        private var toolOriginalReasoning = ""
+        private var toolPrefixReasoning: String?
+        private var toolPrefixVisible: String?
+        private(set) var toolCall: ToolCall?
+        private(set) var visibleBeforeTool: String?
+        private(set) var visible = ""
+        private(set) var reasoning = ""
+        private(set) var thinkingBeforeTool: String?
+
+        init(startsInThinking: Bool = false) {
+            self.startsInThinking = startsInThinking
+            tracker = ThinkingStateTracker(startInThinking: startsInThinking)
+        }
+
+        private mutating func consumeText(_ text: String) {
+            let part = tracker.process(text)
+            reasoning += part.reasoning
+            visible += part.content
+        }
+
+        private mutating func consumeTool(_ text: String) {
+            toolText? += text
+            if tracker.phase == .thinking { reasoning += text } else { visible += text }
+        }
+
+        // An unfinished or plainly non-JSON tool opener is ordinary text.
+        // Replay it through the thinking tracker so a closing thought tag
+        // inside the provisional text can still change channels.
+        private mutating func replayTool(_ tail: String) {
+            let raw = (toolText ?? "") + tail
+            visible = toolOriginalVisible
+            reasoning = toolOriginalReasoning
+            toolText = nil
+            toolBodyIsJSON = nil
+            toolPrefixVisible = nil
+            toolPrefixReasoning = nil
+            consumeText(raw)
+        }
+
+        mutating func append(_ text: String) {
+            pending += text
+            while !pending.isEmpty {
+                if toolText != nil, toolBodyIsJSON == nil,
+                   let first = pending.firstIndex(where: { !$0.isWhitespace }) {
+                    if pending[first] == "{" {
+                        toolBodyIsJSON = true
+                    } else {
+                        let end = pending.index(after: first)
+                        let literal = String(pending[..<end])
+                        pending = String(pending[end...])
+                        replayTool(literal)
+                        continue
+                    }
+                }
+                let marker = toolText == nil ? "<tool_call>" : "</tool_call>"
+                if let range = pending.range(of: marker) {
+                    let before = String(pending[..<range.lowerBound])
+                    pending = String(pending[range.upperBound...])
+                    if toolText == nil {
+                        consumeText(before)
+                        let tail = tracker.flush()
+                        reasoning += tail.reasoning
+                        visible += tail.content
+                        toolOriginalVisible = visible
+                        toolOriginalReasoning = reasoning
+                        toolBodyIsJSON = nil
+                        toolPrefixReasoning = tracker.phase == .responding ? reasoning : nil
+                        toolPrefixVisible = tracker.phase == .responding ? visible : nil
+                        toolText = ""
+                        consumeTool(marker)
+                    } else {
+                        consumeTool(before + marker)
+                        if let toolText, let call = ChatViewModel.parseResponse(toolText).toolCall,
+                           toolCall == nil, tracker.phase == .responding {
+                            toolCall = call
+                            thinkingBeforeTool = toolPrefixReasoning
+                            visibleBeforeTool = toolPrefixVisible
+                        }
+                        toolText = nil
+                        toolBodyIsJSON = nil
+                        toolPrefixReasoning = nil
+                        toolPrefixVisible = nil
+                    }
+                    continue
+                }
+                let hold = (1..<marker.count).reversed().first {
+                    pending.hasSuffix(String(marker.prefix($0)))
+                } ?? 0
+                let ready = String(pending.dropLast(hold))
+                pending = String(pending.suffix(hold))
+                if toolText == nil { consumeText(ready) } else { consumeTool(ready) }
+                break
+            }
+        }
+
+        private mutating func drainPending() {
+            if toolText == nil { consumeText(pending) } else { consumeTool(pending) }
+            pending = ""
+            let tail = tracker.flush()
+            reasoning += tail.reasoning
+            visible += tail.content
+        }
+
+        mutating func finish(response: String) {
+            // An unfinished JSON payload in the response stays opaque. Inside
+            // thinking, replay it so a real closing thought tag can be recognized.
+            var replayStart: String.Index?
+            if let toolText, tracker.phase == .thinking {
+                let raw = toolText + pending
+                replayStart = response.range(of: raw, options: [.backwards, .anchored, .literal])?.lowerBound
+                let tail = pending
+                pending = ""
+                replayTool(tail)
+            }
+            drainPending()
+
+            // An unclosed XML tag in ordinary prose can be a literal example.
+            // Find the opener that actually entered the current block. Repeated
+            // mentions inside that block do not start new blocks.
+            guard tracker.phase == .thinking, tracker.activeOpener == "<think>" else { return }
+            // The unfinished tool suffix was replayed as ordinary thinking text.
+            // Keep that interpretation in both scans, without changing complete
+            // tool frames earlier in the response.
+            func appendForScan(_ range: Range<String.Index>, to display: inout ThinkingDisplay) {
+                guard let replayStart, range.upperBound > replayStart else {
+                    display.append(String(response[range]))
+                    return
+                }
+                if range.lowerBound <= replayStart {
+                    display.append(String(response[range.lowerBound..<replayStart]))
+                    display.drainPending()
+                    display.consumeText(String(response[replayStart..<range.upperBound]))
+                } else {
+                    display.consumeText(String(response[range]))
+                }
+            }
+
+            var scan = ThinkingDisplay(startsInThinking: startsInThinking)
+            var cursor = response.startIndex
+            var candidate: String.Index?
+            while let open = response.range(of: "<think>", range: cursor..<response.endIndex) {
+                appendForScan(cursor..<open.lowerBound, to: &scan)
+                scan.drainPending()
+                if scan.tracker.phase == .responding, scan.toolText == nil {
+                    candidate = open.lowerBound
+                }
+                appendForScan(open, to: &scan)
+                cursor = open.upperBound
+            }
+            guard let candidate else { return }
+            var prefix = ThinkingDisplay(startsInThinking: startsInThinking)
+            appendForScan(response.startIndex..<candidate, to: &prefix)
+            prefix.drainPending()
+            guard prefix.tracker.phase == .responding, prefix.toolText == nil,
+                  !prefix.visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            visible = prefix.visible + String(response[candidate...])
+            reasoning = prefix.reasoning
+        }
+    }
+
+    static func displayThinking(
+        _ response: String, startsInThinking: Bool = false, finished: Bool
+    ) -> (visible: String, thinking: String?) {
+        var display = ThinkingDisplay(startsInThinking: startsInThinking)
+        display.append(response)
+        if finished { display.finish(response: response) }
+        return (display.visible, display.reasoning.isEmpty ? nil : display.reasoning)
     }
 
     struct ParsedResponse {

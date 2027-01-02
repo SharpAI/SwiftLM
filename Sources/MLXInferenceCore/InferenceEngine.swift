@@ -104,9 +104,12 @@ public struct GenerationToken: Sendable {
     public let isThinking: Bool
     public let toolCall: BuddyToolCall?
     public let finishReason: BuddyGenerationFinishReason?
+    /// The template opened a reasoning block before the first inline chunk.
+    public let startsInThinking: Bool
 
     public init(text: String, isThinking: Bool = false, toolCall: BuddyToolCall? = nil,
-                finishReason: BuddyGenerationFinishReason? = nil) {
+                finishReason: BuddyGenerationFinishReason? = nil, startsInThinking: Bool = false) {
+        self.startsInThinking = startsInThinking
         self.text = text
         self.isThinking = isThinking
         self.toolCall = toolCall
@@ -942,7 +945,8 @@ extension InferenceEngine {
         tools: [[String: any Sendable]]? = nil,
         structuredHistory: Bool = false,
         thinkingRequest: BuddyThinkingRequest? = nil,
-        reportFinishReason: Bool = false
+        reportFinishReason: Bool = false,
+        inlineThinkingForDisplay: Bool = false
     ) -> AsyncStream<GenerationToken> {
         let runID = generationQueue.enqueue()
         return AsyncStream { continuation in
@@ -1057,8 +1061,15 @@ extension InferenceEngine {
                             hasTools: tools?.isEmpty == false)
                     }
 
+                    var firstDisplayChunk = true
+                    var displayStartsInThinking = false
                     func emitText(_ fragment: String) {
                         guard !fragment.isEmpty else { return }
+                        if inlineThinkingForDisplay {
+                            continuation.yield(GenerationToken(text: fragment, startsInThinking: firstDisplayChunk && displayStartsInThinking))
+                            firstDisplayChunk = false
+                            return
+                        }
                         emittedOutput += fragment
                         if enableThinking {
                             if emittedOutput.contains("<think>") && !emittedOutput.contains("</think>") {
@@ -1094,6 +1105,13 @@ extension InferenceEngine {
                     // a character-length heuristic (which was consistently off by 2–3×
                     // for CJK and code content).
                     let baseTokens = lmInput.text.tokens.size
+                    if inlineThinkingForDisplay && enableThinking {
+                        let tokens = lmInput.text.tokens.flattened()
+                        let tailTokens = tokens.size > 0 ? tokens[max(0, tokens.size - 32)...].asArray(Int.self) : []
+                        let tail = await container.tokenizer.decode(tokenIds: tailTokens, skipSpecialTokens: false)
+                        displayStartsInThinking = ThinkingStateTracker.opensUnclosedThinkingBlock(tail)
+                        guard !Task.isCancelled, self.generationQueue.isValid(runID) else { return }
+                    }
                     self.activeContextTokens = baseTokens
                     
                     // maxContextWindow is already set during loadModel() from config.json

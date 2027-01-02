@@ -1,3 +1,4 @@
+import MLXInferenceCore
 import Foundation
 import HTTPTypes
 import Hummingbird

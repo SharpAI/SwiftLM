@@ -385,8 +385,7 @@ final class ChatViewModel: ObservableObject {
             while let open = response.range(of: "<think>", range: cursor..<response.endIndex) {
                 scan.append(String(response[cursor..<open.lowerBound]))
                 scan.drainPending()
-                if scan.tracker.phase == .responding, scan.toolText == nil,
-                   !scan.visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if scan.tracker.phase == .responding, scan.toolText == nil {
                     candidate = open.lowerBound
                 }
                 scan.append(String(response[open]))
@@ -396,7 +395,8 @@ final class ChatViewModel: ObservableObject {
             var prefix = ThinkingDisplay(startsInThinking: startsInThinking)
             prefix.append(String(response[..<candidate]))
             prefix.drainPending()
-            guard prefix.tracker.phase == .responding, prefix.toolText == nil else { return }
+            guard prefix.tracker.phase == .responding, prefix.toolText == nil,
+                  !prefix.visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             visible = prefix.visible + String(response[candidate...])
             reasoning = prefix.reasoning
         }

@@ -3979,11 +3979,11 @@ struct ThinkingStateTracker {
     static let closePattern = try! Regex(#"</thinking>|</think>|<channel\|>"#)
 
     static func nonStreamingOpen(in text: Substring) -> Range<String.Index>? {
-        openPattern.firstMatch(in: text)?.range
+        text.firstMatch(of: openPattern)?.range
     }
 
     static func nonStreamingClose(in text: Substring) -> Range<String.Index>? {
-        closePattern.firstMatch(in: text)?.range
+        text.firstMatch(of: closePattern)?.range
     }
 
     /// - Parameter startInThinking: true when the chat template already emitted an
